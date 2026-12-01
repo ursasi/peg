@@ -34,7 +34,7 @@ The one thing that goes online is 检查更新 in the menu, and only when you as
 |---|---|
 | **Frozen-screen snip** | Every display is captured first, so the selection overlay never appears in the output and the magnifier works on real pixels. |
 | **Window snapping** | Hover a window and it is outlined; click to take the whole window, drag to pick your own rectangle. |
-| **Inline annotation** | 8 tools (rectangle, ellipse, arrow, pen, marker, text, mosaic, blur) drawn straight onto the frozen screen. What you draw is what you get. |
+| **Inline annotation** | 8 tools (rectangle, ellipse, arrow, pen, marker, text, mosaic, blur) drawn straight onto the frozen screen. What you draw is what you get, and any drawn mark can be picked up and dragged afterwards; shrinking the frame no longer throws away what sits outside it. |
 | **Scroll capture** | Manually scroll a region; frames are aligned by row fingerprints and stitched, both downwards and upwards, with a live preview of the finished picture beside the frame. |
 | **GIF recording** | Frame a region, record up to 20 s at 12 fps, stop with the same shortcut. The same blue frame as the snip marks exactly what is being recorded. |
 | **Clothesline** | Recent shots hang from a slowly rippling rope with a timestamp under each sheet; hover for a preview, click to copy, ⌘-click to pick several and drag them out together, drag anywhere (⌥-drag to pin it where you drop), double-click to open. How fast it drops and leaves, and how big it is, are in settings. The clothesline idea comes from Tendedero. |
@@ -102,7 +102,7 @@ size for the next one.
 
 ### Download
 
-Grab `Peg-0.6.1.zip` from [Releases](https://github.com/ursasi/peg/releases), unzip it, and
+Grab `Peg-0.7.0.zip` from [Releases](https://github.com/ursasi/peg/releases), unzip it, and
 double-click `install.command`. It copies Peg into `/Applications`, clears the
 quarantine flag and opens it.
 
@@ -175,7 +175,6 @@ It exists so automation never has to synthesise system-wide key events.
 - One display per selection; nothing spans screens.
 - Scroll capture needs manual scrolling and refuses frames it cannot align
   confidently rather than guessing.
-- Annotations cannot be moved after they are drawn.
 - Copying a GIF puts a still frame on the clipboard; drag the file for the
   animation.
 - macOS 14+ only, and no notarization.
