@@ -6,12 +6,146 @@ import UniformTypeIdentifiers
 import ScreenCaptureKit
 import VideoToolbox
 
-/// Scrolling capture: the user scrolls a window by hand, we sample the chosen
-/// region, stitch what moved, and hand back one tall image.
-///
-/// Manual scrolling is deliberate. Driving the scroll from here would need the
-/// Accessibility permission and would fight momentum; sampling frames needs
-/// nothing but the screen recording permission we already have.
+/// Background worker owning the stitcher so frame conversion, matching, and
+/// preview downscaling never block the main thread.
+private final class ScrollWorker: @unchecked Sendable {
+    let queue = DispatchQueue(label: "com.zhangshuohua.peg.scroll-worker", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var busy = false
+    private var active = true
+
+    private var stitcher = ScrollStitcher()
+    private var lastTimestamp: Double = -1
+    private var expectedSize: CGSize = .zero
+    private var screenWidth: CGFloat = 1
+    private var region: CGRect = .zero
+    private var dumpedFrames = 0
+    private var debugPrevious: ScrollFrame?
+
+    var onPreview: ((CGImage?, Int, Int) -> Void)?
+    var onWarnFast: (() -> Void)?
+
+    func configure(region: CGRect, expectedSize: CGSize, screenWidth: CGFloat) {
+        queue.sync {
+            self.region = region
+            self.expectedSize = expectedSize
+            self.screenWidth = max(1, screenWidth)
+            self.stitcher = ScrollStitcher()
+            self.lastTimestamp = -1
+            self.dumpedFrames = 0
+            self.debugPrevious = nil
+        }
+    }
+
+    func enqueue(_ image: CGImage, timestamp: Double) {
+        stateLock.lock()
+        guard active, !busy else {
+            stateLock.unlock()
+            return
+        }
+        busy = true
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.busy = false
+                self.stateLock.unlock()
+            }
+            self.process(image, timestamp: timestamp)
+        }
+    }
+
+    func finishImage() -> CGImage? {
+        stateLock.lock()
+        active = false
+        stateLock.unlock()
+        return queue.sync {
+            let result = stitcher.image()
+            stitcher = ScrollStitcher()
+            lastTimestamp = -1
+            return result
+        }
+    }
+
+    func cancel() {
+        stateLock.lock()
+        active = false
+        stateLock.unlock()
+        queue.async { [weak self] in
+            self?.stitcher = ScrollStitcher()
+            self?.lastTimestamp = -1
+        }
+    }
+
+    private func process(_ image: CGImage, timestamp: Double) {
+        if timestamp > 0, timestamp <= lastTimestamp { return }
+        lastTimestamp = timestamp
+
+        let frame: ScrollFrame?
+        if abs(CGFloat(image.width) - expectedSize.width) < 2,
+           abs(CGFloat(image.height) - expectedSize.height) < 2 {
+            frame = ScrollFrame(image: image)
+        } else {
+            let scale = CGFloat(image.width) / screenWidth
+            let rect = CGRect(x: region.minX * scale,
+                              y: region.minY * scale,
+                              width: region.width * scale,
+                              height: region.height * scale).integral
+                .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            guard rect.width >= 8, rect.height >= 8, let cropped = image.cropping(to: rect) else { return }
+            frame = ScrollFrame(image: cropped)
+        }
+        guard let frame else { return }
+
+        if ProcessInfo.processInfo.environment["PEG_DUMP"] == "1", dumpedFrames < 40 {
+            dumpFrame(frame)
+        }
+
+        let update = stitcher.ingest(frame)
+        if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1" {
+            NSLog("Peg scroll %dx%d -> %@", frame.width, frame.height, String(describing: update))
+        }
+        switch update {
+        case .seeded, .appended:
+            let preview = stitcher.previewImage()
+            let w = stitcher.width
+            let h = stitcher.totalHeight
+            let cb = onPreview
+            DispatchQueue.main.async { cb?(preview, w, h) }
+        case .failed:
+            if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1", let before = debugPrevious {
+                NSLog("Peg scroll fail: %@", ScrollMatcher.diagnose(before, frame))
+            }
+            let warn = onWarnFast
+            DispatchQueue.main.async { warn?() }
+        case .unchanged, .ignored:
+            break
+        }
+        if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1" { debugPrevious = frame }
+    }
+
+    private func dumpFrame(_ frame: ScrollFrame) {
+        dumpedFrames += 1
+        guard let provider = CGDataProvider(data: Data(frame.bytes) as CFData),
+              let image = CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8,
+                                  bitsPerPixel: 32, bytesPerRow: frame.width * 4,
+                                  space: frame.colorSpace,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent)
+        else { return }
+        let url = URL(fileURLWithPath: String(format: "/tmp/pegdump-%03d.png", dumpedFrames))
+        if let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, image, nil)
+            CGImageDestinationFinalize(destination)
+        }
+    }
+}
+
+/// Scrolling capture: the user scrolls a window by hand while we capture,
+/// match and stitch frames on a background queue, updating a live preview HUD.
 @MainActor
 final class ScrollSession {
     static let shared = ScrollSession()
@@ -19,29 +153,21 @@ final class ScrollSession {
     private(set) var isActive = false
 
     private var screen: NSScreen?
-    private var region: CGRect = .zero      // top-left origin, screen-local points
+    private var region: CGRect = .zero
     private var border: NSWindow?
     private var hud: ScrollHUD?
     private var filter: SCContentFilter?
     private var display: SCDisplay?
     private var stream: SCStream?
     private var receiver: ScrollFrameReceiver?
-    private var busy = false
-    private var expectedSize: CGSize = .zero
-    private var screenScale: CGFloat = 2
-    private var lastTimestamp: Double = -1
-
-    private var stitcher = ScrollStitcher()
+    private var worker: ScrollWorker?
     private var task: Task<Void, Never>?
-
-    // MARK: - Lifecycle
 
     func start(region: CGRect, screen: NSScreen) {
         guard !isActive else { return }
         isActive = true
         self.screen = screen
         self.region = region
-        stitcher = ScrollStitcher()
 
         showBorder(on: screen)
         let hud = ScrollHUD()
@@ -49,6 +175,19 @@ final class ScrollSession {
         hud.onCancel = { [weak self] in self?.cancel() }
         hud.show(region: region, on: screen)
         self.hud = hud
+
+        let worker = ScrollWorker()
+        worker.onPreview = { [weak self] image, width, height in
+            MainActor.assumeIsolated {
+                self?.hud?.setPreview(image, sizeText: "\(width) × \(height) px")
+            }
+        }
+        worker.onWarnFast = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.hud?.flashWarning("滚太快了，慢一点")
+            }
+        }
+        self.worker = worker
 
         startStream()
 
@@ -62,19 +201,36 @@ final class ScrollSession {
 
     func cancel() {
         guard isActive else { return }
+        worker?.cancel()
         stop()
     }
 
     func finish() {
         guard isActive else { return }
-        let image = stitcher.image()
+        let currentWorker = worker
         stop()
-        guard let image else { return }
-        Clip.copy(image)
-        if let url = Storage.save(image) {
-            Shelf.shared.insert(url)
+        guard let currentWorker else { return }
+
+        let autoCopy = Prefs.autoCopy
+        let needsPNG = autoCopy || Prefs.format == .png
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let raw = currentWorker.finishImage() else { return }
+            let finished = Rounded.apply(raw)
+            let pngData = needsPNG ? Clip.pngData(from: finished) : nil
+            if autoCopy, let pngData {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { Clip.copy(pngData: pngData) }
+                }
+            }
+            let url = Storage.save(finished, preEncodedPNG: pngData)
+            let thumb = url.flatMap { Thumbnailer.make(from: finished, maxPixel: 560, cacheFor: $0) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let url { Shelf.shared.insert(url, thumb: thumb) }
+                    Shelf.shared.flash()
+                }
+            }
         }
-        Shelf.shared.flash()
     }
 
     private func stop() {
@@ -90,11 +246,8 @@ final class ScrollSession {
         receiver = nil
         filter = nil
         display = nil
-        busy = false
-        stitcher = ScrollStitcher()
+        worker = nil
     }
-
-    // MARK: - Sampling
 
     private func startStream() {
         task = Task { [weak self] in
@@ -108,7 +261,7 @@ final class ScrollSession {
     }
 
     private func openStream() async throws {
-        guard let screen, let displayID = Displays.id(of: screen) else { return }
+        guard let screen, let displayID = Displays.id(of: screen), let worker else { return }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let match = content.displays.first(where: { $0.displayID == displayID }) else {
             hud?.setStatus("找不到显示器")
@@ -119,124 +272,39 @@ final class ScrollSession {
             SCContentFilter(display: match, excludingApplications: [$0], exceptingWindows: [])
         } ?? SCContentFilter(display: match, excludingWindows: [])
         let mode = CGDisplayCopyDisplayMode(match.displayID)
-        screenScale = CGFloat(mode?.pixelWidth ?? match.width) / max(1, screen.frame.width)
-        expectedSize = CGSize(width: (region.width * screenScale).rounded(),
-                              height: (region.height * screenScale).rounded())
+        let screenScale = CGFloat(mode?.pixelWidth ?? match.width) / max(1, screen.frame.width)
+        let expectedSize = CGSize(width: (region.width * screenScale).rounded(),
+                                  height: (region.height * screenScale).rounded())
+
+        worker.configure(region: region, expectedSize: expectedSize, screenWidth: screen.frame.width)
 
         let config = SCStreamConfiguration()
-        // Only ask for the selection, at native pixels.
         config.sourceRect = region
-        config.width = Int(expectedSize.width)
-        config.height = Int(expectedSize.height)
+        config.width = max(2, Int(expectedSize.width))
+        config.height = max(2, Int(expectedSize.height))
         config.showsCursor = false
         config.scalesToFit = false
         config.captureResolution = .best
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 10)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
         config.queueDepth = 4
 
-        let receiver = ScrollFrameReceiver { [weak self] image, timestamp in
-            MainActor.assumeIsolated { self?.handleFrame(image, timestamp: timestamp) }
+        let receiver = ScrollFrameReceiver { [weak worker] image, timestamp in
+            worker?.enqueue(image, timestamp: timestamp)
         }
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         try stream.addStreamOutput(receiver, type: .screen, sampleHandlerQueue: receiver.queue)
         try await stream.startCapture()
 
+        guard isActive else {
+            try? await stream.stopCapture()
+            return
+        }
         self.filter = filter
         self.display = match
         self.receiver = receiver
         self.stream = stream
-        if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1" {
-            NSLog("Peg scroll stream %dx%d sourceRect=%@ scale=%.2f",
-                  Int(expectedSize.width), Int(expectedSize.height),
-                  NSStringFromRect(region), screenScale)
-        }
     }
-
-    /// Called for every delivered frame, on the main actor. Frames that arrive
-    /// while the previous one is still being matched are dropped: stitching an
-    /// older frame after a newer one would corrupt the join.
-    private func handleFrame(_ image: CGImage, timestamp: Double) {
-        guard isActive, !busy else { return }
-        if timestamp > 0, timestamp <= lastTimestamp { return }
-        lastTimestamp = timestamp
-        busy = true
-        defer { busy = false }
-
-        let frame: ScrollFrame?
-        if abs(CGFloat(image.width) - expectedSize.width) < 2,
-           abs(CGFloat(image.height) - expectedSize.height) < 2 {
-            frame = ScrollFrame(image: image)
-        } else {
-            // sourceRect was ignored: crop out of the full frame.
-            let scale = CGFloat(image.width) / max(1, screen?.frame.width ?? 1)
-            let rect = CGRect(x: region.minX * scale,
-                              y: region.minY * scale,
-                              width: region.width * scale,
-                              height: region.height * scale).integral
-                .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-            guard rect.width >= 8, rect.height >= 8, let cropped = image.cropping(to: rect) else { return }
-            frame = ScrollFrame(image: cropped)
-        }
-        guard let frame else { return }
-        if ProcessInfo.processInfo.environment["PEG_DUMP"] == "1", dumpedFrames < 40 {
-            dumpFrame(frame)
-        }
-        let started = Date()
-        ingest(frame)
-        if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1" {
-            NSLog("Peg scroll frame %dx%d took %.0f ms", frame.width, frame.height,
-                  Date().timeIntervalSince(started) * 1000)
-        }
-    }
-
-    private var dumpedFrames = 0
-
-    private func dumpFrame(_ frame: ScrollFrame) {
-        dumpedFrames += 1
-        guard let provider = CGDataProvider(data: Data(frame.bytes) as CFData),
-              let image = CGImage(width: frame.width, height: frame.height, bitsPerComponent: 8,
-                                  bitsPerPixel: 32, bytesPerRow: frame.width * 4,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                                  provider: provider, decode: nil, shouldInterpolate: false,
-                                  intent: .defaultIntent)
-        else { return }
-        let url = URL(fileURLWithPath: String(format: "/tmp/pegdump-%03d.png", dumpedFrames))
-        if let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
-            CGImageDestinationAddImage(destination, image, nil)
-            CGImageDestinationFinalize(destination)
-        }
-    }
-
-    private func ingest(_ frame: ScrollFrame) {
-        guard isActive else { return }
-        let update = stitcher.ingest(frame)
-        if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1" {
-            NSLog("Peg scroll %dx%d -> %@", frame.width, frame.height, String(describing: update))
-        }
-        switch update {
-        case .seeded, .appended:
-            updatePreview()
-        case .failed:
-            if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1", let before = debugPrevious {
-                NSLog("Peg scroll fail: %@", ScrollMatcher.diagnose(before, frame))
-            }
-        case .unchanged, .ignored:
-            break
-        }
-        if ProcessInfo.processInfo.environment["PEG_DEBUG"] == "1" { debugPrevious = frame }
-    }
-
-    /// The preview is sampled directly from the stitcher's row store, so it is
-    /// cheap enough to refresh on every frame that actually adds content.
-    private func updatePreview() {
-        hud?.setPreview(stitcher.previewImage())
-    }
-
-    private var debugPrevious: ScrollFrame?
-
-    // MARK: - Overlay
 
     private func showBorder(on screen: NSScreen) {
         let window = NSWindow(contentRect: screen.frame,
@@ -247,7 +315,7 @@ final class ScrollSession {
         window.backgroundColor = .clear
         window.hasShadow = false
         window.level = .screenSaver
-        window.ignoresMouseEvents = true   // the real window underneath must scroll
+        window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         window.isReleasedWhenClosed = false
         window.contentView = ScrollBorderView(region: region)
@@ -257,7 +325,6 @@ final class ScrollSession {
     }
 }
 
-/// Dims everything outside the region and outlines it.
 final class ScrollBorderView: NSView {
     private let region: CGRect
 
@@ -278,14 +345,12 @@ final class ScrollBorderView: NSView {
         NSColor.black.withAlphaComponent(0.30).setFill()
         outside.fill()
 
-        let borderPath = NSBezierPath(rect: region.insetBy(dx: -0.5, dy: -0.5))
-        borderPath.lineWidth = 1.5
-        NSColor.systemBlue.setStroke()
-        borderPath.stroke()
+        FrameStyle.draw(in: region)
     }
 }
 
-/// The little panel with the progress and the two buttons.
+/// Non-activating live preview HUD beside the scrolling region so keyboard
+/// scrolling (Space / PageDown / arrows) stays focused on the target app.
 @MainActor
 final class ScrollHUD {
     var onFinish: (() -> Void)?
@@ -295,15 +360,11 @@ final class ScrollHUD {
     private var content: ScrollHUDView?
 
     func show(region: CGRect, on screen: NSScreen) {
-        let size = NSSize(width: 250, height: 350)
+        let size = NSSize(width: 256, height: 364)
         let gap: CGFloat = 14
         let margin: CGFloat = 8
 
-        // Beside the region first (right, then left), so the preview and the
-        // thing being captured can be watched together. Only fall back to
-        // above/below when the screen is too narrow.
-        var origin = CGPoint(x: region.maxX + gap,
-                             y: region.midY - size.height / 2)
+        var origin = CGPoint(x: region.maxX + gap, y: region.midY - size.height / 2)
         if origin.x + size.width > screen.frame.width - margin {
             let left = region.minX - size.width - gap
             if left >= margin {
@@ -334,18 +395,21 @@ final class ScrollHUD {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isReleasedWhenClosed = false
         panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
         panel.contentView = view
-        panel.makeKeyAndOrderFront(nil)
-        panel.makeFirstResponder(view)
+        // Non-activating orderFront so the user's browser/editor keeps keyboard focus.
+        panel.orderFrontRegardless()
         self.panel = panel
     }
 
-    func setStatus(_ text: String) {
-        content?.setStatus(text)
+    func setStatus(_ text: String) { content?.setStatus(text) }
+
+    func setPreview(_ image: CGImage?, sizeText: String) {
+        content?.setPreview(image, sizeText: sizeText)
     }
 
-    func setPreview(_ image: CGImage?) {
-        content?.setPreview(image)
+    func flashWarning(_ text: String) {
+        content?.flashWarning(text)
     }
 
     func close() {
@@ -360,15 +424,17 @@ final class ScrollHUDView: NSView {
     var onCancel: (() -> Void)?
 
     private let title = NSTextField(labelWithString: "滚动截图")
+    private let sizeBadge = NSTextField(labelWithString: "")
     private let preview = ScrollPreviewView(frame: .zero)
-    private let hint = NSTextField(labelWithString: "⏎ 完成　·　⎋ 取消　·　⌃⌥X 也能完成")
+    private let hint = NSTextField(labelWithString: "")
     private let doneButton = NSButton(title: "完成", target: nil, action: nil)
     private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
+    private var warningWork: DispatchWorkItem?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
         layer?.cornerRadius = 14
         layer?.masksToBounds = true
 
@@ -376,11 +442,18 @@ final class ScrollHUDView: NSView {
         title.textColor = .white
         addSubview(title)
 
-        preview.message = "在框内滚动"
+        sizeBadge.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        sizeBadge.textColor = NSColor.white.withAlphaComponent(0.65)
+        sizeBadge.alignment = .right
+        addSubview(sizeBadge)
+
+        preview.message = "在框内缓慢滚动"
         addSubview(preview)
 
+        let finishKey = ShortcutStore.shortcut(for: .scroll).display
+        hint.stringValue = "按 \(finishKey) 或点击「完成」结束"
         hint.font = .systemFont(ofSize: 10)
-        hint.textColor = NSColor.white.withAlphaComponent(0.45)
+        hint.textColor = NSColor.white.withAlphaComponent(0.50)
         addSubview(hint)
 
         doneButton.bezelStyle = .rounded
@@ -401,14 +474,24 @@ final class ScrollHUDView: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    func setPreview(_ image: CGImage?) {
+    func setPreview(_ image: CGImage?, sizeText: String) {
         preview.image = image
+        sizeBadge.stringValue = sizeText
+        needsLayout = true
     }
 
-    /// Used only for real failures (the stream could not start). Normal
-    /// progress is shown as the picture itself, not as a row count.
     func setStatus(_ text: String) {
         preview.message = text
+    }
+
+    func flashWarning(_ text: String) {
+        preview.warning = text
+        warningWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.preview.warning = nil }
+        }
+        warningWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1, execute: work)
     }
 
     override func layout() {
@@ -416,6 +499,9 @@ final class ScrollHUDView: NSView {
         let pad: CGFloat = 14
         title.sizeToFit()
         title.frame.origin = NSPoint(x: pad, y: 14)
+
+        sizeBadge.sizeToFit()
+        sizeBadge.frame.origin = NSPoint(x: bounds.width - pad - sizeBadge.frame.width, y: 15)
 
         let buttonSize = NSSize(width: 68, height: 26)
         let buttonY = bounds.height - pad - buttonSize.height
@@ -446,8 +532,6 @@ final class ScrollHUDView: NSView {
     @objc private func cancel() { onCancel?() }
 }
 
-/// The live stitched picture. It is fitted into the card so the growth reads
-/// even when the result becomes much taller than it is wide.
 final class ScrollPreviewView: NSView {
     var image: CGImage? {
         didSet {
@@ -456,9 +540,8 @@ final class ScrollPreviewView: NSView {
         }
     }
 
-    var message: String? {
-        didSet { needsDisplay = true }
-    }
+    var message: String? { didSet { needsDisplay = true } }
+    var warning: String? { didSet { needsDisplay = true } }
 
     override var isFlipped: Bool { true }
 
@@ -476,12 +559,15 @@ final class ScrollPreviewView: NSView {
                                y: available.midY - size.height / 2,
                                width: size.width, height: size.height)
 
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(roundedRect: frame, xRadius: 3, yRadius: 3).addClip()
-            NSGraphicsContext.current?.imageInterpolation = .high
-            NSImage(cgImage: image,
-                    size: NSSize(width: image.width, height: image.height)).draw(in: frame)
-            NSGraphicsContext.restoreGraphicsState()
+            if let cg = NSGraphicsContext.current?.cgContext {
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(roundedRect: frame, xRadius: 3, yRadius: 3).addClip()
+                cg.interpolationQuality = .high
+                cg.translateBy(x: 0, y: frame.minY + frame.maxY)
+                cg.scaleBy(x: 1, y: -1)
+                cg.draw(image, in: frame)
+                NSGraphicsContext.restoreGraphicsState()
+            }
 
             NSColor.white.withAlphaComponent(0.16).setStroke()
             let border = NSBezierPath(roundedRect: frame, xRadius: 3, yRadius: 3)
@@ -490,32 +576,34 @@ final class ScrollPreviewView: NSView {
         }
 
         if let message, !message.isEmpty {
-            draw(message)
+            drawPill(message, color: NSColor.black.withAlphaComponent(0.62), atBottom: false)
+        }
+        if let warning, !warning.isEmpty {
+            drawPill(warning, color: NSColor.systemOrange.withAlphaComponent(0.90), atBottom: true)
         }
     }
 
-    private func draw(_ text: String) {
+    private func drawPill(_ text: String, color: NSColor, atBottom: Bool) {
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         paragraph.lineBreakMode = .byWordWrapping
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.92),
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.96),
             .paragraphStyle: paragraph
         ]
-        let maxWidth = max(40, bounds.width - 28)
+        let maxWidth = max(40, bounds.width - 24)
         let measured = (text as NSString).boundingRect(
             with: NSSize(width: maxWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attributes)
         let size = CGSize(width: min(maxWidth, ceil(measured.width) + 18),
-                          height: ceil(measured.height) + 12)
-        let plate = CGRect(x: bounds.midX - size.width / 2,
-                           y: bounds.midY - size.height / 2,
-                           width: size.width, height: size.height)
-        NSColor.black.withAlphaComponent(0.62).setFill()
+                          height: ceil(measured.height) + 10)
+        let y = atBottom ? bounds.maxY - size.height - 10 : bounds.midY - size.height / 2
+        let plate = CGRect(x: bounds.midX - size.width / 2, y: y, width: size.width, height: size.height)
+        color.setFill()
         NSBezierPath(roundedRect: plate, xRadius: 6, yRadius: 6).fill()
-        (text as NSString).draw(with: plate.insetBy(dx: 9, dy: 6),
+        (text as NSString).draw(with: plate.insetBy(dx: 9, dy: 5),
                                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                                 attributes: attributes)
     }

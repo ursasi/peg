@@ -18,28 +18,32 @@ enum ShortcutAction: String, CaseIterable {
     var title: String {
         switch self {
         case .snip: return "截图"
-        case .snipMarkup: return "截图并标注"
-        case .record: return "录制 GIF"
+        case .snipMarkup: return "截图并批注"
+        case .record: return "录屏 (GIF / MP4)"
         case .scroll: return "长截图"
         case .shelf: return "晾图绳"
         case .history: return "截图历史"
         case .pastePin: return "贴到屏幕"
         case .historyPrevious: return "标注：上一张历史"
         case .historyNext: return "标注：下一张历史"
-
         }
     }
 
-    /// ⌃⌥ plus a letter, spelled out so it is obvious what is being replaced.
+    /// Actions that only fire inside the snip overlay may be bound to a bare
+    /// key with no modifier flags.
+    var allowsBareKey: Bool {
+        self == .historyPrevious || self == .historyNext
+    }
+
     var fallback: Shortcut {
         switch self {
-        case .snip: return Shortcut(keyCode: UInt32(kVK_ANSI_X), modifiers: Shortcut.defaultModifiers)
-        case .snipMarkup: return Shortcut(keyCode: UInt32(kVK_ANSI_A), modifiers: Shortcut.defaultModifiers)
+        case .snip: return Shortcut(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(optionKey))
+        case .snipMarkup: return Shortcut(keyCode: UInt32(kVK_ANSI_1), modifiers: UInt32(optionKey))
         case .record: return Shortcut(keyCode: UInt32(kVK_ANSI_G), modifiers: Shortcut.defaultModifiers)
         case .scroll: return Shortcut(keyCode: UInt32(kVK_ANSI_L), modifiers: Shortcut.defaultModifiers)
         case .shelf: return Shortcut(keyCode: UInt32(kVK_ANSI_S), modifiers: Shortcut.defaultModifiers)
         case .history: return Shortcut(keyCode: UInt32(kVK_ANSI_H), modifiers: Shortcut.defaultModifiers)
-        case .pastePin: return Shortcut(keyCode: UInt32(kVK_ANSI_V), modifiers: Shortcut.defaultModifiers)
+        case .pastePin: return Shortcut(keyCode: UInt32(kVK_ANSI_3), modifiers: UInt32(optionKey))
         // Plain keys: they only act while a snip overlay is up.
         case .historyPrevious: return Shortcut(keyCode: UInt32(kVK_ANSI_Comma), modifiers: 0)
         case .historyNext: return Shortcut(keyCode: UInt32(kVK_ANSI_Period), modifiers: 0)
@@ -73,7 +77,7 @@ struct Shortcut: Equatable {
         return flags
     }
 
-    /// "⌃⌥X" — the same order Apple uses.
+    /// "⌥Q" / "⌃⌥G" — the same order Apple uses.
     var display: String {
         var text = ""
         if modifiers & UInt32(controlKey) != 0 { text += "⌃" }
@@ -83,10 +87,60 @@ struct Shortcut: Equatable {
         return text + Shortcut.keyName(keyCode)
     }
 
+    var isFunctionKey: Bool {
+        switch Int(keyCode) {
+        case kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+             kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12:
+            return true
+        default:
+            return false
+        }
+    }
+
     var isUsable: Bool {
-        // A bare letter would eat typing everywhere, and a modifier-only
-        // combination cannot be registered at all.
-        modifiers != 0
+        // A bare letter would eat typing everywhere, except single function
+        // keys (F1–F12) which many users like for quick screenshot triggers.
+        modifiers != 0 || isFunctionKey
+    }
+
+    /// Key equivalent suitable for `NSMenuItem.keyEquivalent`.
+    var menuKeyEquivalent: String {
+        func special(_ scalar: Int) -> String {
+            UnicodeScalar(scalar).map(String.init) ?? ""
+        }
+        switch Int(keyCode) {
+        case kVK_Space: return " "
+        case kVK_Return: return "\r"
+        case kVK_Escape: return "\u{1B}"
+        case kVK_Delete: return "\u{08}"
+        case kVK_ForwardDelete: return special(NSDeleteFunctionKey)
+        case kVK_Tab: return "\t"
+        case kVK_Home: return special(NSHomeFunctionKey)
+        case kVK_End: return special(NSEndFunctionKey)
+        case kVK_PageUp: return special(NSPageUpFunctionKey)
+        case kVK_PageDown: return special(NSPageDownFunctionKey)
+        case kVK_LeftArrow: return special(NSLeftArrowFunctionKey)
+        case kVK_RightArrow: return special(NSRightArrowFunctionKey)
+        case kVK_UpArrow: return special(NSUpArrowFunctionKey)
+        case kVK_DownArrow: return special(NSDownArrowFunctionKey)
+        case kVK_F1: return special(NSF1FunctionKey)
+        case kVK_F2: return special(NSF2FunctionKey)
+        case kVK_F3: return special(NSF3FunctionKey)
+        case kVK_F4: return special(NSF4FunctionKey)
+        case kVK_F5: return special(NSF5FunctionKey)
+        case kVK_F6: return special(NSF6FunctionKey)
+        case kVK_F7: return special(NSF7FunctionKey)
+        case kVK_F8: return special(NSF8FunctionKey)
+        case kVK_F9: return special(NSF9FunctionKey)
+        case kVK_F10: return special(NSF10FunctionKey)
+        case kVK_F11: return special(NSF11FunctionKey)
+        case kVK_F12: return special(NSF12FunctionKey)
+        case kVK_ANSI_Comma: return ","
+        case kVK_ANSI_Period: return "."
+        default:
+            let name = Shortcut.keyName(keyCode)
+            return name.count == 1 ? name.lowercased() : ""
+        }
     }
 
     static func keyName(_ keyCode: UInt32) -> String {
@@ -171,11 +225,13 @@ struct Shortcut: Equatable {
     }
 }
 
-/// Bindings live in UserDefaults: "7:6144" is key code 7 with ⌃⌥.
+/// Bindings live in UserDefaults: "12:2048" is key code 12 (Q) with ⌥.
 enum ShortcutStore {
     private static let key = "shortcuts"
+    private static var cache: [ShortcutAction: Shortcut]?
 
     static var bindings: [ShortcutAction: Shortcut] {
+        if let cache { return cache }
         let stored = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
         var result: [ShortcutAction: Shortcut] = [:]
         for action in ShortcutAction.allCases {
@@ -185,6 +241,7 @@ enum ShortcutStore {
                 result[action] = action.fallback
             }
         }
+        cache = result
         return result
     }
 
@@ -201,11 +258,13 @@ enum ShortcutStore {
         for (entry, value) in current { raw[entry.rawValue] = encode(value) }
         raw[action.rawValue] = encode(shortcut)
         UserDefaults.standard.set(raw, forKey: key)
+        cache = nil
         return true
     }
 
     static func reset() {
         UserDefaults.standard.removeObject(forKey: key)
+        cache = nil
     }
 
     static func action(for shortcut: Shortcut) -> ShortcutAction? {

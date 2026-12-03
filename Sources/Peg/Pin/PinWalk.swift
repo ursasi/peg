@@ -4,10 +4,6 @@ import ImageIO
 
 /// One continuous walk for the pin shortcut: the most recent copies first, then
 /// the shots on disk that were never copied, newest first, looping at the end.
-///
-/// Two segments rather than two commands: the clipboard is only ever the last
-/// thing copied, so without the disk tail the walk dead-ends quickly — and the
-/// disk tail on its own would ignore everything copied from other apps.
 @MainActor
 final class PinWalk {
     static let shared = PinWalk()
@@ -23,8 +19,6 @@ final class PinWalk {
     private var cursor = 0
     private var lastUsed = Date.distantPast
 
-    /// How stale the list may get before it is rebuilt. Copies and captures are
-    /// both spotted live; the disk scan is the only expensive part.
     private let lifetime: TimeInterval = 2
     private let restartAfter: TimeInterval = 12
 
@@ -42,7 +36,6 @@ final class PinWalk {
         return item
     }
 
-    /// Called when a new capture joins the shelf.
     func reset() {
         cursor = 0
         lastUsed = .distantPast
@@ -68,22 +61,22 @@ final class PinWalk {
             }
         }
 
-        // Shots on disk that were never seen on the clipboard. The same shot is
-        // re-encoded on its way to disk and to the pasteboard, so the bytes
-        // differ: match on "written at about the same moment, same pixels".
-        for url in HistoryStore.files() {
+        let now = Date()
+        // Only inspect image dimensions for files written within the last 120s
+        // instead of opening every historical screenshot on disk.
+        for url in HistoryStore.files() where !GIFFile.isVideo(url) {
             let written = modificationDate(of: url)
-            if isAlreadyOnClipboard(written: written, size: pixelSize(of: url),
-                                    in: clipboardShots) { continue }
+            if !clipboardShots.isEmpty,
+               now.timeIntervalSince(written) < 120,
+               isAlreadyOnClipboard(written: written, size: pixelSize(of: url), in: clipboardShots) {
+                continue
+            }
             candidates.append(Candidate(date: written, item: .file(url)))
         }
 
-        // One merged timeline: newest first, no matter which side it came from.
-        // Appending the disk shots after the clipboard ones would put an old
-        // capture ahead of something copied a second ago.
         candidates.sort { $0.date > $1.date }
         items = candidates.map(\.item)
-        builtAt = Date()
+        builtAt = now
     }
 
     private static func describe(_ item: Item) -> String {
@@ -102,8 +95,7 @@ final class PinWalk {
     private func isAlreadyOnClipboard(written: Date,
                                       size: CGSize?,
                                       in shots: [(date: Date, size: CGSize)]) -> Bool {
-        guard !shots.isEmpty, let size else { return false }
-        guard Date().timeIntervalSince(written) < 120 else { return false }
+        guard let size else { return false }
         return shots.contains { shot in
             abs(shot.date.timeIntervalSince(written)) < 5 && shot.size == size
         }

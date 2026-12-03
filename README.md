@@ -34,13 +34,14 @@ The one thing that goes online is 检查更新 in the menu, and only when you as
 |---|---|
 | **Frozen-screen snip** | Every display is captured first, so the selection overlay never appears in the output and the magnifier works on real pixels. |
 | **Window snapping** | Hover a window and it is outlined; click to take the whole window, drag to pick your own rectangle. |
-| **Inline annotation** | 8 tools (rectangle, ellipse, arrow, pen, marker, text, mosaic, blur) drawn straight onto the frozen screen. What you draw is what you get, and any drawn mark can be picked up and dragged afterwards; shrinking the frame no longer throws away what sits outside it. |
-| **Scroll capture** | Manually scroll a region; frames are aligned by row fingerprints and stitched, both downwards and upwards, with a live preview of the finished picture beside the frame. |
-| **GIF recording** | Frame a region, record up to 20 s at 12 fps, stop with the same shortcut. The same blue frame as the snip marks exactly what is being recorded. |
-| **Clothesline** | Recent shots hang from a slowly rippling rope with a timestamp under each sheet; hover for a preview, click to copy, ⌘-click to pick several and drag them out together, drag anywhere (⌥-drag to pin it where you drop), double-click to open. How fast it drops and leaves, and how big it is, are in settings. The clothesline idea comes from Tendedero. |
-| **Pins** | Any shot floats above other windows, movable and zoomable, with a shadow and outline so it never melts into the wallpaper. Clipboard text pins too, as a dark code card with a line-number gutter and light syntax colouring; drag it as one piece, hold ⌥ to select inside. |
-| **History** | `⌃⌥H` browses everything on disk with search, annotate, pin and trash. |
-| **Settings** | Save folder, PNG/JPEG + quality, auto-copy, history retention, rounded corners, dock icon, the line's size and timing, and editable shortcuts. |
+| **Inline annotation** | 9 tools (rectangle, ellipse, arrow, pen, highlighter, text, numbered steps, mosaic, blur) drawn straight onto the frozen screen with full Undo/Redo (`⌘Z` / `⇧⌘Z`), Shift-constrained shapes, 8-handle resize, and arrow-key nudging. Any drawn mark can be picked up and dragged afterwards; shrinking the frame keeps marks outside it. |
+| **Offline OCR** | Native macOS Vision text recognition (Chinese & English, zero network). Extract text straight from a selection (`E`), a pin, the clothesline, or history. |
+| **Scroll capture** | Manually scroll a region; frames are aligned off the main thread by row fingerprints and stitched both downwards and upwards, with a live preview and resolution counter beside the frame. |
+| **GIF & MP4 recording** | Frame a region, record as GIF (with duplicate-frame compression and true frame timing) or 30 fps hardware-encoded MP4, stop with the same shortcut or cancel cleanly. |
+| **Clothesline** | Recent shots hang from a GPU-animated rippling rope with a timestamp under each sheet; hover for a Retina preview (including animated GIFs), click to copy, ⌘-click to pick several and drag them out together, drag anywhere (⌥-drag to pin where you drop), double-click to open. |
+| **Pins** | Any shot floats above other windows — drag to move, scroll to zoom, `⌘` + scroll for opacity, double-click or `Esc` to close, right-click for OCR, annotate, or click-through. Clipboard text pins as a syntax-highlighted dark code card with line numbers; hold `⌥` to select or scroll inside. |
+| **History** | `⌃⌥H` opens instantly with async thumbnails, search, single-click select, double-click annotate, drag-out, OCR, pin, and trash. |
+| **Settings** | Save folder, PNG/JPEG + quality, GIF/MP4 recording format, launch at login, auto-copy, history retention, rounded corners, dock icon, clothesline size & timing, and editable shortcuts with conflict warnings (including F1–F12). |
 
 ## A closer look
 
@@ -73,11 +74,11 @@ syntax colouring; copied images become pins that float above other windows.
 
 | Key | Action |
 |---|---|
-| `⌃⌥X` | Snip and save — release the mouse and it is already copied and written to disk |
-| `⌃⌥A` | Snip and annotate — the tool bar appears under the selection |
-| `⌃⌥G` | Record a GIF — frame a region, press again to stop |
+| `⌥Q` | Snip and save — release the mouse and it is already copied and written to disk |
+| `⌥1` | Snip and annotate — the tool bar appears under the selection |
+| `⌃⌥G` | Record GIF / MP4 — frame a region, press again to stop |
 | `⌃⌥L` | Long capture — frame a region and scroll; the frames are stitched |
-| `⌃⌥V` | Pin: press once for the most recent copy, again to walk back through recent copies and then the shots on disk (images as pictures, text as code cards); stops repeating the same picture |
+| `⌥3` | Pin: press once for the most recent copy, again to walk back through recent copies and then the shots on disk (images as pictures, text as code cards); skips password-manager secrets |
 | `⌃⌥H` | Screenshot history |
 | `<` `>` | Inside a snip: walk back / forward through recent captures — the frame, the selection and the marks come back, ready to edit (the `,` `.` keys, with or without ⇧) |
 | `⌃⌥S` | Show / hide the clothesline |
@@ -86,23 +87,22 @@ Hold `⇧` with a snip to keep Peg's own windows in the frame — the clotheslin
 pin, the settings window — which is how you photograph Peg itself. Or tick
 「截图包含 Peg 自己的窗口」 in the menu to keep it on.
 
-An existing frame is moved by dragging inside it and resized by its four corner
-handles; a plain click leaves it alone. Drag outside to start a new one.
+An existing frame is moved by dragging inside it and resized by any of its 8
+corner or edge handles; arrow keys nudge by 1 px (`⇧` for 10 px), `⌘A` selects
+the full screen, and dragging outside starts a new selection.
 
-While sniffing a region: `R` `O` `A` `P` `H` `T` `M` `B` pick a tool (rect,
-ellipse, arrow, pen, highlighter, text, mosaic, blur), `⌘Z` undoes, `⏎` commits,
-`P` pins the selection, `L` starts a scroll capture, `Esc` leaves the tool and
-then the snip. With a tool up, the wheel sizes it (`[` and `]` do the same), a
-placed caption can be dragged and double-clicked to change its words, and ⏎ in a
-caption finishes the snip while ⇧⏎ or ⌥⏎ starts a new line. The wheel sizes
-the selected mark, or the caption being typed; with nothing selected it sets the
-size for the next one.
+While annotating: `R` `O` `A` `D` `H` `T` `N` `M` `B` (or `1`–`9`) pick a tool
+(rect, ellipse, arrow, draw/pen, highlighter, text, numbered step, mosaic, blur),
+hold `⇧` to constrain squares/circles/45° arrows, `⌘Z` / `⇧⌘Z` undo & redo,
+`E` runs offline OCR, `P` pins the selection, `L` starts a scroll capture,
+`⏎` or `⌘C` commits, `c` / `⇧c` copies the colour under the cursor, and `Esc`
+leaves the tool and then the snip.
 
 ## Install
 
 ### Download
 
-Grab `Peg-0.7.0.zip` from [Releases](https://github.com/ursasi/peg/releases), unzip it, and
+Grab `Peg-0.8.0.zip` from [Releases](https://github.com/ursasi/peg/releases), unzip it, and
 double-click `install.command`. It copies Peg into `/Applications`, clears the
 quarantine flag and opens it.
 

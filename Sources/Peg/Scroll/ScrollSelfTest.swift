@@ -197,12 +197,112 @@ enum ScrollSelfTest {
             } else {
                 check("mosaic flattens", false)
             }
+
+            // Horizontal & vertical arrows must NOT be dropped as degenerate.
+            var horizArrow = AnnotationShape(tool: .arrow, color: .systemRed, lineWidth: 4)
+            horizArrow.start = CGPoint(x: 10, y: 50)
+            horizArrow.end = CGPoint(x: 110, y: 50)
+            check("horizontal arrow is not degenerate", !horizArrow.isDegenerate)
+
+            var vertArrow = AnnotationShape(tool: .arrow, color: .systemRed, lineWidth: 4)
+            vertArrow.start = CGPoint(x: 50, y: 10)
+            vertArrow.end = CGPoint(x: 50, y: 110)
+            check("vertical arrow is not degenerate", !vertArrow.isDegenerate)
+
+            // Numbered step badge renders without error and is never degenerate.
+            var step = AnnotationShape(tool: .number, color: .systemRed, lineWidth: 4)
+            step.start = CGPoint(x: 80, y: 50)
+            step.number = 1
+            check("step badge is not degenerate", !step.isDegenerate)
+            check("step badge flattens", AnnotationRenderer.flatten(base, shapes: [step]) != nil)
         } else {
             check("white test image", false)
         }
 
+        // PixelSampler zero-copy check on RGBA and BGRA formats.
+        print("pixel sampler")
+        if let rgbaImg = makeSolidImage(r: 12, g: 134, b: 245, bgra: false),
+           let sampler = PixelSampler(rgbaImg) {
+            let rgb = sampler.rgb(x: 4, y: 4)
+            check("rgba pixel readout", rgb?.0 == 12 && rgb?.1 == 134 && rgb?.2 == 245,
+                  "got \(String(describing: rgb))")
+        } else {
+            check("rgba sampler init", false)
+        }
+        if let bgraImg = makeSolidImage(r: 210, g: 45, b: 88, bgra: true),
+           let sampler = PixelSampler(bgraImg) {
+            let rgb = sampler.rgb(x: 4, y: 4)
+            check("bgra pixel readout", rgb?.0 == 210 && rgb?.1 == 45 && rgb?.2 == 88,
+                  "got \(String(describing: rgb))")
+        } else {
+            check("bgra sampler init", false)
+        }
+
+        // CodeStyle syntax highlighting: strings protect // and comments protect keywords.
+        print("code style")
+        let snippet = "let value: MyType = 42 // return 123\nlet url = \"https://example.com\""
+        let highlighted = CodeStyle.highlight(snippet, size: 14)
+        let nsSnippet = snippet as NSString
+        let urlRange = nsSnippet.range(of: "//example")
+        let commentKeyword = nsSnippet.range(of: "return")
+        let letRange = nsSnippet.range(of: "let")
+        let typeRange = nsSnippet.range(of: "MyType")
+        let numRange = nsSnippet.range(of: "42")
+        let urlColor = highlighted.attribute(.foregroundColor, at: urlRange.location, effectiveRange: nil) as? NSColor
+        let commentColor = highlighted.attribute(.foregroundColor, at: commentKeyword.location, effectiveRange: nil) as? NSColor
+        let letColor = highlighted.attribute(.foregroundColor, at: letRange.location, effectiveRange: nil) as? NSColor
+        let typeColor = highlighted.attribute(.foregroundColor, at: typeRange.location, effectiveRange: nil) as? NSColor
+        let numColor = highlighted.attribute(.foregroundColor, at: numRange.location, effectiveRange: nil) as? NSColor
+        check("string protects // inside URL", urlColor == CodeStyle.string, "got \(String(describing: urlColor))")
+        check("comment protects keyword inside comment", commentColor == CodeStyle.comment, "got \(String(describing: commentColor))")
+        check("keyword is highlighted", letColor == CodeStyle.keyword, "got \(String(describing: letColor))")
+        check("type is highlighted", typeColor == CodeStyle.type, "got \(String(describing: typeColor))")
+        check("number is highlighted", numColor == CodeStyle.number, "got \(String(describing: numColor))")
+
+        // Shortcut defaults & tool keys.
+        print("shortcuts")
+        check("snip default is ⌥Q", ShortcutAction.snip.fallback.display == "⌥Q",
+              "got \(ShortcutAction.snip.fallback.display)")
+        check("snipMarkup default is ⌥1", ShortcutAction.snipMarkup.fallback.display == "⌥1",
+              "got \(ShortcutAction.snipMarkup.fallback.display)")
+        check("pastePin default is ⌥3", ShortcutAction.pastePin.fallback.display == "⌥3",
+              "got \(ShortcutAction.pastePin.fallback.display)")
+        check("P does not collide with any annotation tool", AnnotationTool.tool(forKey: "p") == nil)
+        check("F1 is usable without modifiers", Shortcut(keyCode: 122, modifiers: 0).isUsable)
+
+        // Upward scrolling stitcher check (topChunks).
+        var upStitcher = ScrollStitcher()
+        _ = upStitcher.ingest(frame(doc, offset: 600, height: viewport))
+        let upUpdate = upStitcher.ingest(frame(doc, offset: 480, height: viewport))
+        if case .appended(let delta, _) = upUpdate {
+            check("upward scroll prepends 120 rows", delta == -120, "got \(delta)")
+        } else {
+            check("upward scroll prepends 120 rows", false, "got \(upUpdate)")
+        }
+        check("upward scroll produces image", upStitcher.image()?.height == viewport + 120)
+
         print(failures == 0 ? "all good" : "\(failures) failed")
         return failures == 0 ? 0 : 1
+    }
+
+    private static func makeSolidImage(r: UInt8, g: UInt8, b: UInt8, bgra: Bool) -> CGImage? {
+        let w = 16, h = 16
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            if bgra {
+                bytes[i] = b; bytes[i + 1] = g; bytes[i + 2] = r; bytes[i + 3] = 255
+            } else {
+                bytes[i] = r; bytes[i + 1] = g; bytes[i + 2] = b; bytes[i + 3] = 255
+            }
+        }
+        let info: CGBitmapInfo = bgra
+            ? CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            : CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                       space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: false,
+                       intent: .defaultIntent)
     }
 
     private static func makeWhiteImage(width: Int, height: Int) -> CGImage? {

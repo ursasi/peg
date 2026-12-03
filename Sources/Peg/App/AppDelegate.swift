@@ -1,12 +1,15 @@
 import AppKit
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static weak var shared: AppDelegate?
     private var statusItem: NSStatusItem?
     private var dockItem: NSMenuItem?
     private var captureSelfItem: NSMenuItem?
     private var lineSizeMenu: NSMenu?
+    private var shortcutMenuItems: [(NSMenuItem, ShortcutAction)] = []
+    private var clickThroughItem: NSMenuItem?
+    private var closePinsItem: NSMenuItem?
     private var debugTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -97,6 +100,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Called after the shortcuts change in settings.
     func reloadHotKeys() {
         setUpHotKeys()
+        refreshMenuShortcuts()
+    }
+
+    /// Called when the user picks a new screenshot folder in settings.
+    func storageFolderChanged() {
+        Shelf.shared.reload()
+        HistoryWindow.shared.reloadIfOpen()
+    }
+
+    private func refreshMenuShortcuts() {
+        for (item, action) in shortcutMenuItems {
+            let shortcut = ShortcutStore.shortcut(for: action)
+            item.keyEquivalent = shortcut.menuKeyEquivalent
+            item.keyEquivalentModifierMask = Shortcut.modifierFlags(from: shortcut.modifiers)
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshCaptureSelfItem()
+        refreshLineSizeItems()
+        updateDockItemState()
+        clickThroughItem?.isHidden = !PinController.shared.hasClickThroughPins
+        closePinsItem?.isEnabled = PinController.shared.hasPins
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -239,6 +265,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
 
         let snip = NSMenuItem(title: "截图并保存", action: #selector(snip), keyEquivalent: "")
         snip.target = self
@@ -248,7 +276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snipMarkup.target = self
         menu.addItem(snipMarkup)
 
-        let record = NSMenuItem(title: "录制 GIF", action: #selector(recordMovie), keyEquivalent: "")
+        let record = NSMenuItem(title: "录屏 (GIF / MP4)", action: #selector(recordMovie), keyEquivalent: "")
         record.target = self
         menu.addItem(record)
 
@@ -297,15 +325,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         captureSelfItem = captureSelf
 
         let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
         menu.addItem(settings)
 
         let openFolder = NSMenuItem(title: "打开图片文件夹", action: #selector(openFolder), keyEquivalent: "")
         openFolder.target = self
         menu.addItem(openFolder)
 
+        let disableClickThrough = NSMenuItem(title: "取消所有贴图鼠标穿透", action: #selector(disablePinClickThrough), keyEquivalent: "")
+        disableClickThrough.target = self
+        disableClickThrough.isHidden = true
+        menu.addItem(disableClickThrough)
+        clickThroughItem = disableClickThrough
+
         let closePins = NSMenuItem(title: "关闭所有贴图", action: #selector(closePins), keyEquivalent: "")
         closePins.target = self
         menu.addItem(closePins)
+        closePinsItem = closePins
 
         menu.addItem(.separator())
 
@@ -328,17 +364,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Real key equivalents, so the shortcut column is right-aligned by
         // AppKit and follows whatever the user binds. Carbon swallows these
         // combinations before the menu sees them, so nothing fires twice.
-        for (item, action) in [(snip, ShortcutAction.snip),
-                               (snipMarkup, .snipMarkup),
-                               (record, .record),
-                               (scroll, .scroll),
-                               (shelf, .shelf),
-                               (history, .history),
-                               (pastePin, .pastePin)] {
-            let shortcut = ShortcutStore.shortcut(for: action)
-            item.keyEquivalent = Shortcut.keyName(shortcut.keyCode).lowercased()
-            item.keyEquivalentModifierMask = Shortcut.modifierFlags(from: shortcut.modifiers)
-        }
+        shortcutMenuItems = [
+            (snip, .snip),
+            (snipMarkup, .snipMarkup),
+            (record, .record),
+            (scroll, .scroll),
+            (shelf, .shelf),
+            (history, .history),
+            (pastePin, .pastePin)
+        ]
+        refreshMenuShortcuts()
 
         item.menu = menu
         item.behavior = [.removalAllowed]
@@ -415,6 +450,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func closePins() {
         PinController.shared.closeAll()
+    }
+
+    @objc private func disablePinClickThrough() {
+        PinController.shared.disableAllClickThrough()
+        HUDToast.shared.show("已关闭所有贴图的鼠标穿透")
     }
 
     @objc private func openPermissionSettings() {

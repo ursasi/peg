@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import UniformTypeIdentifiers
 
 /// Everything the user can change, remembered between launches.
@@ -55,6 +56,11 @@ enum Prefs {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "saveFormat") }
     }
 
+    static var recordFormat: RecordFormat {
+        get { RecordFormat(rawValue: UserDefaults.standard.string(forKey: "recordFormat") ?? "gif") ?? .gif }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "recordFormat") }
+    }
+
     /// 0.5 ... 1.0, only used for JPEG.
     static var quality: Double {
         get {
@@ -74,26 +80,21 @@ enum Prefs {
         set { UserDefaults.standard.set(newValue, forKey: "historyDays") }
     }
 
-    /// Show Peg in the Dock as well as the menu bar.
     static var showInDock: Bool {
         get { UserDefaults.standard.bool(forKey: "showInDock") }
         set { UserDefaults.standard.set(newValue, forKey: "showInDock") }
     }
 
-    /// Round the corners of every capture. On unless the user turns it off.
     static var roundedCorners: Bool {
         get { UserDefaults.standard.object(forKey: "roundedCorners") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "roundedCorners") }
     }
 
-    /// Copy every snip to the clipboard without being asked.
     static var autoCopy: Bool {
         get { UserDefaults.standard.object(forKey: "autoCopy") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "autoCopy") }
     }
 
-    /// How many frozen frames the replay history keeps. A fixed count: the
-    /// oldest is dropped when a new one arrives.
     static var sessionLimit: Int {
         get {
             let stored = UserDefaults.standard.integer(forKey: "sessionLimit")
@@ -102,21 +103,18 @@ enum Prefs {
         set { UserDefaults.standard.set(newValue, forKey: "sessionLimit") }
     }
 
-    /// Keep Peg's own windows in the shot. Off by default so the clothesline,
-    /// the hover preview and pins stay out of ordinary captures.
     static var captureSelf: Bool {
         get { UserDefaults.standard.object(forKey: "captureSelf") as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: "captureSelf") }
     }
 }
 
-/// A flipped container so the settings stack starts at the top of the scroll
-/// view instead of being pinned to its bottom.
 final class SettingsDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// A plain settings window: where shots go, what format, and clipboard habits.
+/// Settings window: storage, image/recording formats, launch at login, clothesline,
+/// and customizable shortcuts with live conflict detection.
 @MainActor
 final class SettingsWindow: NSWindowController {
     static let shared = SettingsWindow()
@@ -126,13 +124,19 @@ final class SettingsWindow: NSWindowController {
                                                    trackingMode: .selectOne,
                                                    target: nil,
                                                    action: nil)
+    private let recordFormatControl = NSSegmentedControl(labels: RecordFormat.allCases.map { $0.title },
+                                                         trackingMode: .selectOne,
+                                                         target: nil,
+                                                         action: nil)
     private let qualityRow = NSStackView()
     private let qualitySlider = NSSlider(value: Prefs.quality, minValue: 0.5, maxValue: 1, target: nil, action: nil)
     private let qualityLabel = NSTextField(labelWithString: "")
+    private let launchAtLoginCheck = NSButton(checkboxWithTitle: "登录 macOS 时自动启动 Peg", target: nil, action: nil)
     private let copyCheck = NSButton(checkboxWithTitle: "截图后自动复制到剪贴板", target: nil, action: nil)
     private let roundCheck = NSButton(checkboxWithTitle: "截图四角改成圆角", target: nil, action: nil)
     private let selfCheck = NSButton(checkboxWithTitle: "截图也拍下 Peg 自己的窗口", target: nil, action: nil)
     private var shortcutButtons: [ShortcutAction: ShortcutRecorderButton] = [:]
+    private let conflictBanner = NSTextField(wrappingLabelWithString: "")
     private let retentionPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let replayPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let lineSizeControl = NSSegmentedControl(labels: LineSize.allCases.map { $0.title },
@@ -141,18 +145,17 @@ final class SettingsWindow: NSWindowController {
                                                       action: nil)
     private let dwellPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let lingerPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    /// The scrolling column of rows, kept so the window can be fitted to it.
     private let stack = NSStackView()
 
     init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 812),
-                              styleMask: [.titled, .closable],
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 510, height: 820),
+                              styleMask: [.titled, .closable, .resizable],
                               backing: .buffered,
                               defer: false)
         window.title = "Peg 设置"
         window.isReleasedWhenClosed = false
-        // The shortcut list made the window tall; shrink it on small displays
-        // instead of letting it run under the Dock.
+        window.minSize = NSSize(width: 480, height: 420)
+        window.maxSize = NSSize(width: 600, height: 1400)
         if let visible = NSScreen.main?.visibleFrame,
            let frame = window.contentView?.frame {
             let limit = visible.height - 24
@@ -179,9 +182,6 @@ final class SettingsWindow: NSWindowController {
     private func buildUI() {
         guard let content = window?.contentView else { return }
 
-        // The shortcut list is long, and with the line's own settings it is
-        // longer than a laptop display. Scrolling beats a window that runs
-        // under the Dock and clips its last rows.
         let scroller = NSScrollView()
         scroller.translatesAutoresizingMaskIntoConstraints = false
         scroller.hasVerticalScroller = true
@@ -211,9 +211,8 @@ final class SettingsWindow: NSWindowController {
             stack.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -22)
         ])
 
-        // Where screenshots go.
-        let folderTitle = NSTextField(labelWithString: "保存位置")
-        folderTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        // Storage folder.
+        let folderTitle = sectionLabel("保存位置")
         folderLabel.font = .systemFont(ofSize: 11)
         folderLabel.textColor = .secondaryLabelColor
         folderLabel.lineBreakMode = .byTruncatingMiddle
@@ -225,9 +224,8 @@ final class SettingsWindow: NSWindowController {
         folderRow.orientation = .horizontal
         folderRow.spacing = 8
 
-        // Format and quality.
-        let formatTitle = NSTextField(labelWithString: "保存格式")
-        formatTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        // Screenshot & recording formats.
+        let formatTitle = sectionLabel("保存格式")
         formatControl.target = self
         formatControl.action = #selector(formatChanged)
         formatControl.segmentStyle = .rounded
@@ -242,30 +240,39 @@ final class SettingsWindow: NSWindowController {
         qualityRow.orientation = .horizontal
         qualityRow.spacing = 10
 
+        recordFormatControl.target = self
+        recordFormatControl.action = #selector(recordFormatChanged)
+        recordFormatControl.segmentStyle = .rounded
+        recordFormatControl.setWidth(110, forSegment: 0)
+        recordFormatControl.setWidth(110, forSegment: 1)
+        let recordRow = Self.shelfRow("录屏格式", control: recordFormatControl, tail: "MP4 支持 30fps、体积更小")
+
         // History retention.
-        let historyTitle = NSTextField(labelWithString: "历史保留")
-        historyTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        let historyTitle = sectionLabel("历史保留")
         replayPopup.addItems(withTitles: ["10 张", "30 张", "50 张"])
         replayPopup.target = self
         replayPopup.action = #selector(replayChanged)
-        let replayRow = NSStackView(views: [replayPopup,
-                                            NSTextField(labelWithString: "标注时可回看最近的截图（超出即删除）")])
+        let replayHint = NSTextField(labelWithString: "标注时可回看最近的截图（超出即删除）")
+        replayHint.font = .systemFont(ofSize: 11)
+        replayHint.textColor = .secondaryLabelColor
+        let replayRow = NSStackView(views: [replayPopup, replayHint])
         replayRow.orientation = .horizontal
         replayRow.spacing = 8
 
         retentionPopup.addItems(withTitles: ["3 天", "7 天", "30 天", "90 天", "永久保留"])
         retentionPopup.target = self
         retentionPopup.action = #selector(retentionChanged)
-        let retentionRow = NSStackView(views: [retentionPopup,
-                                               NSTextField(labelWithString: "之后的截图会自动移到废纸篓")])
+        let retentionHint = NSTextField(labelWithString: "之后的截图会自动移到废纸篓")
+        retentionHint.font = .systemFont(ofSize: 11)
+        retentionHint.textColor = .secondaryLabelColor
+        let retentionRow = NSStackView(views: [retentionPopup, retentionHint])
         retentionRow.orientation = .horizontal
         retentionRow.spacing = 10
-        (retentionRow.arrangedSubviews[1] as? NSTextField)?.textColor = .secondaryLabelColor
-        (retentionRow.arrangedSubviews[1] as? NSTextField)?.font = .systemFont(ofSize: 11)
 
-        // Clipboard.
-        let clipTitle = NSTextField(labelWithString: "剪贴板")
-        clipTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        // General & clipboard.
+        let generalTitle = sectionLabel("常规与剪贴板")
+        launchAtLoginCheck.target = self
+        launchAtLoginCheck.action = #selector(launchAtLoginChanged)
         copyCheck.target = self
         copyCheck.action = #selector(copyChanged)
         roundCheck.target = self
@@ -273,10 +280,8 @@ final class SettingsWindow: NSWindowController {
         selfCheck.target = self
         selfCheck.action = #selector(selfChanged)
 
-        // The clothesline: how big it is, and when it comes and goes.
-        let shelfTitle = NSTextField(labelWithString: "晾图绳")
-        shelfTitle.font = .systemFont(ofSize: 12, weight: .semibold)
-
+        // Clothesline.
+        let shelfTitle = sectionLabel("晾图绳")
         lineSizeControl.target = self
         lineSizeControl.action = #selector(lineSizeChanged)
         lineSizeControl.segmentStyle = .rounded
@@ -295,16 +300,19 @@ final class SettingsWindow: NSWindowController {
         let dwellRow = Self.shelfRow("悬停屏幕最上端", control: dwellPopup, tail: "后出现")
         let lingerRow = Self.shelfRow("指针离开", control: lingerPopup, tail: "后收起")
 
-        // Shortcuts, one row per action.
-        let shortcutTitle = NSTextField(labelWithString: "快捷键")
-        shortcutTitle.font = .systemFont(ofSize: 12, weight: .semibold)
+        // Shortcuts.
+        let shortcutTitle = sectionLabel("快捷键")
+        conflictBanner.font = .systemFont(ofSize: 11, weight: .medium)
+        conflictBanner.textColor = .systemRed
+        conflictBanner.isHidden = true
 
         var shortcutRows: [NSView] = []
         for action in ShortcutAction.allCases {
             let label = NSTextField(labelWithString: action.title)
             label.font = .systemFont(ofSize: 12)
-            let button = ShortcutRecorderButton(shortcut: ShortcutStore.shortcut(for: action))
-            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 132).isActive = true
+            let button = ShortcutRecorderButton(shortcut: ShortcutStore.shortcut(for: action),
+                                                allowsBareKey: action.allowsBareKey)
+            button.widthAnchor.constraint(greaterThanOrEqualToConstant: 138).isActive = true
             button.onCapture = { [weak self] captured in
                 self?.capture(captured, for: action)
             }
@@ -318,26 +326,31 @@ final class SettingsWindow: NSWindowController {
         let resetShortcuts = NSButton(title: "恢复默认", target: self, action: #selector(resetShortcuts))
         resetShortcuts.bezelStyle = .inline
         resetShortcuts.controlSize = .small
-
         let resetRow = NSStackView(views: [resetShortcuts, NSView()])
         resetRow.orientation = .horizontal
 
         let note = NSTextField(wrappingLabelWithString:
-            "标注时　1–8 选工具　⏎ 完成　P 贴到屏幕　L 长截图　Esc 取消\n截图时按住 ⇧ 会连 Peg 自己的窗口一起拍下")
+            "标注时 1–9 选工具 · E 识字 · P 贴图 · L 长截图 · ⏎ 完成\n贴图上 滚轮缩放 · ⌘+滚轮调透明度 · 双击关闭")
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
 
-        for view in [folderTitle, folderRow, formatTitle, formatControl, qualityRow,
-                     historyTitle, retentionRow, replayRow, clipTitle, copyCheck, roundCheck, selfCheck,
+        for view in [folderTitle, folderRow,
+                     formatTitle, formatControl, qualityRow, recordRow,
+                     historyTitle, retentionRow, replayRow,
+                     generalTitle, launchAtLoginCheck, copyCheck, roundCheck, selfCheck,
                      shelfTitle, sizeRow, dwellRow, lingerRow,
-                     shortcutTitle] + shortcutRows + [resetRow, note] {
+                     shortcutTitle, conflictBanner] + shortcutRows + [resetRow, note] {
             stack.addArrangedSubview(view)
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
     }
 
-    /// A label, a control, and an optional trailing hint, lined up like the
-    /// other rows in this window.
+    private func sectionLabel(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        return label
+    }
+
     private static func shelfRow(_ title: String, control: NSView, tail: String?) -> NSStackView {
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 12)
@@ -355,8 +368,6 @@ final class SettingsWindow: NSWindowController {
         return row
     }
 
-    /// As tall as the rows need and the display allows. Anything past that
-    /// scrolls, so the window never runs under the Dock.
     private func fitToContent() {
         guard let window, let content = window.contentView else { return }
         content.layoutSubtreeIfNeeded()
@@ -373,25 +384,49 @@ final class SettingsWindow: NSWindowController {
         formatControl.selectedSegment = Prefs.format == .png ? 0 : 1
         formatControl.setWidth(110, forSegment: 0)
         formatControl.setWidth(110, forSegment: 1)
+        recordFormatControl.selectedSegment = Prefs.recordFormat == .gif ? 0 : 1
         qualitySlider.doubleValue = Prefs.quality
         qualityLabel.stringValue = "\(Int((Prefs.quality * 100).rounded()))%"
         qualityRow.isHidden = Prefs.format != .jpeg
         let days = Prefs.historyDays
         retentionPopup.selectItem(at: days == 0 ? 4 : days <= 3 ? 0 : days <= 7 ? 1 : days <= 30 ? 2 : 3)
         replayPopup.selectItem(at: Prefs.sessionLimit == 10 ? 0 : Prefs.sessionLimit == 50 ? 2 : 1)
+        launchAtLoginCheck.state = SMAppService.mainApp.status == .enabled ? .on : .off
         copyCheck.state = Prefs.autoCopy ? .on : .off
-        refreshShortcutTitles()
         roundCheck.state = Prefs.roundedCorners ? .on : .off
         selfCheck.state = Prefs.captureSelf ? .on : .off
         lineSizeControl.selectedSegment = LineSize.allCases.firstIndex(of: ShelfMetrics.lineSize) ?? 1
         dwellPopup.selectItem(at: Self.nearestIndex(of: ShelfMetrics.dwell, in: ShelfMetrics.dwellChoices))
         lingerPopup.selectItem(at: Self.nearestIndex(of: ShelfMetrics.linger, in: ShelfMetrics.lingerChoices))
+        refreshShortcutTitles()
     }
 
-    /// A stored value may sit between presets (an older default, say); the
-    /// popup shows the closest one without rewriting the preference.
     private static func nearestIndex(of value: TimeInterval, in choices: [TimeInterval]) -> Int {
         choices.enumerated().min { abs($0.element - value) < abs($1.element - value) }?.offset ?? 0
+    }
+
+    @objc private func launchAtLoginChanged() {
+        let enable = launchAtLoginCheck.state == .on
+        do {
+            if enable {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            launchAtLoginCheck.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            let alert = NSAlert()
+            alert.messageText = enable ? "无法开启登录自启动" : "无法关闭登录自启动"
+            alert.informativeText = "\(error.localizedDescription)\n可在「系统设置 → 通用 → 登录项」里手动管理。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
+    }
+
+    @objc private func recordFormatChanged() {
+        let formats = RecordFormat.allCases
+        let index = max(0, min(formats.count - 1, recordFormatControl.selectedSegment))
+        Prefs.recordFormat = formats[index]
     }
 
     @objc private func lineSizeChanged() {
@@ -421,6 +456,7 @@ final class SettingsWindow: NSWindowController {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Prefs.folderURL = url
         _ = Prefs.ensureFolder()
+        AppDelegate.shared?.storageFolderChanged()
         refresh()
     }
 
@@ -456,7 +492,6 @@ final class SettingsWindow: NSWindowController {
             return
         }
         guard ShortcutStore.set(shortcut, for: action) else {
-            // Someone else already owns it: point at the collision.
             NSSound.beep()
             let owner = ShortcutStore.bindings.first { $0.value == shortcut }?.key
             let alert = NSAlert()
@@ -477,8 +512,17 @@ final class SettingsWindow: NSWindowController {
     }
 
     private func refreshShortcutTitles() {
+        let failed = Set(HotKeyCenter.shared.failed)
         for action in ShortcutAction.allCases {
             shortcutButtons[action]?.setShortcut(ShortcutStore.shortcut(for: action))
+            shortcutButtons[action]?.isConflicted = failed.contains(action)
+        }
+        if failed.isEmpty {
+            conflictBanner.isHidden = true
+        } else {
+            let names = HotKeyCenter.shared.failed.map(\.title).joined(separator: "、")
+            conflictBanner.stringValue = "⚠︎ 以下快捷键被系统或其他应用占用，未能生效：\(names)"
+            conflictBanner.isHidden = false
         }
     }
 

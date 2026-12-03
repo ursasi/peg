@@ -3,9 +3,8 @@ import ImageIO
 
 /// Reading the shots folder, and throwing away the ones nobody wants any more.
 enum HistoryStore {
-    /// Formats the shelf and the history will show. GIF because the recorder
-    /// writes them, TIFF because plenty of apps still hand you one.
-    static let extensions: Set<String> = ["png", "jpg", "jpeg", "gif", "tif", "tiff"]
+    /// Formats the shelf and history will show: images, GIFs, and MP4 recordings.
+    static let extensions: Set<String> = ["png", "jpg", "jpeg", "gif", "tif", "tiff", "mp4", "mov"]
 
     static func files(in folder: URL = Prefs.folderURL) -> [URL] {
         let urls = (try? FileManager.default.contentsOfDirectory(
@@ -22,8 +21,6 @@ enum HistoryStore {
             ?? .distantPast
     }
 
-    /// Delete shots older than the retention window. Zero days means keep
-    /// everything, which is what "never" should mean.
     @discardableResult
     static func purge(olderThanDays days: Int = Prefs.historyDays) -> Int {
         guard days > 0 else { return 0 }
@@ -41,8 +38,14 @@ enum HistoryStore {
     }
 }
 
-/// Every shot on disk, in one window: the thing Snipaste's history does, except
-/// it survives relaunches because the files are the history.
+struct HistoryEntry {
+    let url: URL
+    let created: Date
+    var thumb: NSImage?
+}
+
+/// Every shot on disk, in one window. Opens instantaneously and decodes
+/// thumbnails asynchronously off the main thread.
 @MainActor
 final class HistoryWindow: NSWindowController {
     static let shared = HistoryWindow()
@@ -51,7 +54,10 @@ final class HistoryWindow: NSWindowController {
     private let grid = HistoryGrid()
     private let search = NSSearchField()
     private let countLabel = NSTextField(labelWithString: "")
-    private var all: [ShotItem] = []
+    private let emptyLabel = NSTextField(labelWithString: "")
+    private var all: [HistoryEntry] = []
+    private var thumbTasks: [URL: Task<Void, Never>] = [:]
+    private var loadGeneration = 0
 
     init() {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 560),
@@ -76,10 +82,13 @@ final class HistoryWindow: NSWindowController {
         window?.makeFirstResponder(grid)
     }
 
+    func reloadIfOpen() {
+        if window?.isVisible == true { reload() }
+    }
+
     private func buildUI() {
         guard let content = window?.contentView else { return }
 
-        // Header: a quiet title, a search field, and how many there are.
         let title = NSTextField(labelWithString: "截图历史")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
 
@@ -106,8 +115,15 @@ final class HistoryWindow: NSWindowController {
         scroll.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(scroll)
 
+        emptyLabel.font = .systemFont(ofSize: 13)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.isHidden = true
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(emptyLabel)
+
         let hint = NSTextField(labelWithString:
-            "双击标注 · ⏎ 复制 · 空格 贴到屏幕上 · ⌫ 移到废纸篓")
+            "单击选中 · 双击标注 · ⌘C 复制 · ⏎ 复制并关闭 · 空格 贴图 · ⌫ 移到废纸篓 · 可直接拖出")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
         hint.translatesAutoresizingMaskIntoConstraints = false
@@ -123,39 +139,79 @@ final class HistoryWindow: NSWindowController {
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -8),
             scroll.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
 
+            emptyLabel.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+
             hint.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
             hint.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 10),
             hint.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
 
-            scroll.bottomAnchor.constraint(equalTo: hint.topAnchor, constant: -0)
+            scroll.bottomAnchor.constraint(equalTo: hint.topAnchor, constant: 0)
         ])
 
-        grid.onActivate = { [weak self] item in self?.copy(item) }
-        grid.onEdit = { item in HistoryWindow.edit(item) }
-        grid.onPin = { item in PinController.shared.pinFile(at: item.url) }
-        grid.onReveal = { item in NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-        grid.onTrash = { [weak self] item in self?.trash(item) }
+        grid.onCopyAndClose = { [weak self] entry in self?.copy(entry, closeWindow: true) }
+        grid.onCopyOnly = { [weak self] entry in self?.copy(entry, closeWindow: false) }
+        grid.onEdit = { entry in HistoryWindow.edit(entry) }
+        grid.onOCR = { [weak self] entry in self?.runOCR(entry) }
+        grid.onPin = { entry in
+            guard !GIFFile.isVideo(entry.url) else {
+                NSWorkspace.shared.open(entry.url)
+                return
+            }
+            PinController.shared.pinFile(at: entry.url)
+        }
+        grid.onReveal = { entry in NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
+        grid.onTrash = { [weak self] entry in self?.trash(entry) }
     }
 
     private func reload() {
-        let items = HistoryStore.files().compactMap { url -> ShotItem? in
-            guard let thumb = Thumbnailer.make(url, maxPixel: 420) else { return nil }
-            return ShotItem(url: url, created: HistoryStore.modified(url), thumb: thumb)
-        }
-        all = items
-        applyFilter()
+        cancelThumbTasks()
+        loadGeneration += 1
+        let gen = loadGeneration
+
+        let urls = HistoryStore.files()
+        all = urls.map { HistoryEntry(url: $0, created: HistoryStore.modified($0), thumb: nil) }
+        applyFilter(preserveSelection: false)
+        loadThumbnails(for: urls, generation: gen)
     }
 
-    private func applyFilter() {
+    private func cancelThumbTasks() {
+        thumbTasks.values.forEach { $0.cancel() }
+        thumbTasks.removeAll()
+    }
+
+    /// Decodes thumbnails asynchronously off the main thread in bounded batches
+    /// so opening a folder with hundreds of shots never stalls the UI.
+    private func loadThumbnails(for urls: [URL], generation: Int) {
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            for url in urls {
+                if Task.isCancelled { return }
+                guard let cg = Thumbnailer.makeCGImage(url, maxPixel: 420) else { continue }
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadGeneration == generation else { return }
+                    let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                    if let idx = self.all.firstIndex(where: { $0.url == url }) {
+                        self.all[idx].thumb = thumb
+                    }
+                    self.grid.updateThumbnail(for: url, image: thumb)
+                }
+            }
+        }
+        if let first = urls.first {
+            thumbTasks[first] = task
+        }
+    }
+
+    private func applyFilter(preserveSelection: Bool) {
         let needle = search.stringValue.trimmingCharacters(in: .whitespaces).lowercased()
         let shown = needle.isEmpty ? all : all.filter { $0.url.lastPathComponent.lowercased().contains(needle) }
-        grid.setItems(shown)
+        grid.setItems(shown, preserveSelection: preserveSelection)
         countLabel.stringValue = "\(shown.count) 张"
+        emptyLabel.isHidden = !shown.isEmpty
+        emptyLabel.stringValue = all.isEmpty ? "暂无截图" : "没有匹配的截图"
         fitWindow(to: shown.count)
     }
 
-    /// Keep the window as tall as the shots need: a mostly empty window looks
-    /// like an unfinished app.
     private func fitWindow(to count: Int) {
         guard let window, let content = window.contentView else { return }
         let usable = max(320, content.bounds.width - 32)
@@ -163,7 +219,7 @@ final class HistoryWindow: NSWindowController {
         let rows = max(1, (count + columns - 1) / columns)
         let gridHeight = 32 + CGFloat(rows) * (124 + 12)
         let chrome: CGFloat = 104
-        let target = min(700, max(300, gridHeight + chrome))
+        let target = min(700, max(320, gridHeight + chrome))
         let delta = target - content.bounds.height
         guard abs(delta) > 2 else { return }
         var frame = window.frame
@@ -173,38 +229,65 @@ final class HistoryWindow: NSWindowController {
     }
 
     @objc private func searchChanged() {
-        applyFilter()
+        applyFilter(preserveSelection: false)
     }
 
-    private func copy(_ item: ShotItem) {
-        Clip.copy(contentsOf: item.url)
-        window?.close()
+    private func copy(_ entry: HistoryEntry, closeWindow: Bool) {
+        Clip.copy(contentsOf: entry.url)
+        if closeWindow {
+            window?.close()
+        } else {
+            HUDToast.shared.show("已复制到剪贴板", on: window?.screen)
+        }
     }
 
-    private func trash(_ item: ShotItem) {
-        try? FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
-        all.removeAll { $0.url == item.url }
-        applyFilter()
+    private func trash(_ entry: HistoryEntry) {
+        try? FileManager.default.trashItem(at: entry.url, resultingItemURL: nil)
+        all.removeAll { $0.url == entry.url }
+        Shelf.shared.remove(url: entry.url)
+        applyFilter(preserveSelection: true)
     }
 
-    private static func edit(_ item: ShotItem) {
-        guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil),
+    private func runOCR(_ entry: HistoryEntry) {
+        guard !GIFFile.isVideo(entry.url),
+              let source = CGImageSourceCreateWithURL(entry.url as CFURL, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
+        let screen = window?.screen ?? Displays.underMouse()
+        Task { @MainActor in
+            do {
+                let text = try await TextOCR.recognize(image)
+                Clip.copy(text)
+                HUDToast.shared.show("已识别并复制 \(text.count) 字", on: screen)
+            } catch {
+                HUDToast.shared.show("未识别到文字", on: screen)
+            }
+        }
+    }
+
+    private static func edit(_ entry: HistoryEntry) {
+        if GIFFile.isAnimated(entry.url) || GIFFile.isVideo(entry.url) {
+            NSWorkspace.shared.open(entry.url)
+            return
+        }
+        guard let source = CGImageSourceCreateWithURL(entry.url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
+        let screen = HistoryWindow.shared.window?.screen ?? Displays.underMouse()
         HistoryWindow.shared.window?.orderOut(nil)
-        AnnotationEditor.shared.present(image: image, on: NSScreen.main)
+        AnnotationEditor.shared.present(image: image, on: screen)
     }
 }
 
-/// A grid of shots. Laid out by hand: a collection view would be more code for
-/// the same result, and this way the spacing is exactly what it looks like.
 final class HistoryGrid: NSView {
-    var onActivate: ((ShotItem) -> Void)?
-    var onEdit: ((ShotItem) -> Void)?
-    var onPin: ((ShotItem) -> Void)?
-    var onReveal: ((ShotItem) -> Void)?
-    var onTrash: ((ShotItem) -> Void)?
+    var onCopyAndClose: ((HistoryEntry) -> Void)?
+    var onCopyOnly: ((HistoryEntry) -> Void)?
+    var onEdit: ((HistoryEntry) -> Void)?
+    var onOCR: ((HistoryEntry) -> Void)?
+    var onPin: ((HistoryEntry) -> Void)?
+    var onReveal: ((HistoryEntry) -> Void)?
+    var onTrash: ((HistoryEntry) -> Void)?
 
     private var cells: [HistoryCell] = []
+    private var cellByURL: [URL: HistoryCell] = [:]
     private var selected = 0
 
     private let cellSize = NSSize(width: 158, height: 124)
@@ -214,34 +297,47 @@ final class HistoryGrid: NSView {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    func setItems(_ items: [ShotItem]) {
+    func setItems(_ items: [HistoryEntry], preserveSelection: Bool) {
+        let oldSelected = selected
         cells.forEach { $0.removeFromSuperview() }
-        cells = items.map { item in
-            let cell = HistoryCell(item: item)
-            cell.onActivate = { [weak self] in self?.onActivate?(item) }
-            cell.onEdit = { [weak self] in self?.onEdit?(item) }
-            cell.onPin = { [weak self] in self?.onPin?(item) }
-            cell.onReveal = { [weak self] in self?.onReveal?(item) }
-            cell.onTrash = { [weak self] in self?.onTrash?(item) }
+        cellByURL.removeAll(keepingCapacity: true)
+        cells = items.map { entry in
+            let cell = HistoryCell(entry: entry)
+            cell.onCopy = { [weak self] in self?.onCopyOnly?(entry) }
+            cell.onEdit = { [weak self] in self?.onEdit?(entry) }
+            cell.onOCR = { [weak self] in self?.onOCR?(entry) }
+            cell.onPin = { [weak self] in self?.onPin?(entry) }
+            cell.onReveal = { [weak self] in self?.onReveal?(entry) }
+            cell.onTrash = { [weak self] in self?.onTrash?(entry) }
             cell.onSelect = { [weak self] in self?.select(cell) }
             addSubview(cell)
+            cellByURL[entry.url] = cell
             return cell
         }
-        selected = 0
+        if preserveSelection && !cells.isEmpty {
+            selected = min(oldSelected, cells.count - 1)
+        } else {
+            selected = 0
+        }
         needsLayout = true
         updateSelection()
     }
 
-    /// The document view grows with its contents, so the available width has to
-    /// come from the scroll view, not from ourselves.
+    func updateThumbnail(for url: URL, image: NSImage) {
+        cellByURL[url]?.setThumbnail(image)
+    }
+
     private var availableWidth: CGFloat {
         max(superview?.bounds.width ?? bounds.width, 320)
     }
 
     override func layout() {
         super.layout()
-        guard !cells.isEmpty else { return }
         let width = availableWidth
+        guard !cells.isEmpty else {
+            setFrameSize(NSSize(width: width, height: max(120, superview?.bounds.height ?? 120)))
+            return
+        }
         let columns = max(1, Int((width - padding * 2 + gap) / (cellSize.width + gap)))
         for (index, cell) in cells.enumerated() {
             let column = index % columns
@@ -259,6 +355,7 @@ final class HistoryGrid: NSView {
     private func select(_ cell: HistoryCell) {
         guard let index = cells.firstIndex(where: { $0 === cell }) else { return }
         selected = index
+        window?.makeFirstResponder(self)
         updateSelection()
     }
 
@@ -278,6 +375,11 @@ final class HistoryGrid: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "c" {
+            if cells.indices.contains(selected) { onCopyOnly?(cells[selected].entry) }
+            return
+        }
         switch event.keyCode {
         case 53:
             window?.close()
@@ -286,11 +388,11 @@ final class HistoryGrid: NSView {
         case 126: step(-1 * max(1, columnsCount()))
         case 125: step(max(1, columnsCount()))
         case 36, 76:
-            if cells.indices.contains(selected) { onActivate?(cells[selected].item) }
+            if cells.indices.contains(selected) { onCopyAndClose?(cells[selected].entry) }
         case 49:
-            if cells.indices.contains(selected) { onPin?(cells[selected].item) }
+            if cells.indices.contains(selected) { onPin?(cells[selected].entry) }
         case 51, 117:
-            if cells.indices.contains(selected) { onTrash?(cells[selected].item) }
+            if cells.indices.contains(selected) { onTrash?(cells[selected].entry) }
         default:
             super.keyDown(with: event)
         }
@@ -301,29 +403,38 @@ final class HistoryGrid: NSView {
     }
 }
 
-/// One shot: the picture, and its name on hover.
-final class HistoryCell: NSView {
-    let item: ShotItem
+/// One shot in the history grid: single click selects, double click annotates,
+/// drag exports file URL directly to any target app.
+final class HistoryCell: NSView, NSDraggingSource {
+    let entry: HistoryEntry
+    private var thumb: NSImage?
     var isSelected = false { didSet { needsDisplay = true } }
     private var hovering = false { didSet { needsDisplay = true } }
 
-    var onActivate: (() -> Void)?
+    var onCopy: (() -> Void)?
     var onEdit: (() -> Void)?
+    var onOCR: (() -> Void)?
     var onPin: (() -> Void)?
     var onReveal: (() -> Void)?
     var onTrash: (() -> Void)?
     var onSelect: (() -> Void)?
 
-    init(item: ShotItem) {
-        self.item = item
+    init(entry: HistoryEntry) {
+        self.entry = entry
+        self.thumb = entry.thumb
         super.init(frame: .zero)
-        toolTip = item.url.lastPathComponent
+        toolTip = entry.url.lastPathComponent
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
     override var isFlipped: Bool { true }
+
+    func setThumbnail(_ image: NSImage) {
+        thumb = image
+        needsDisplay = true
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -342,19 +453,33 @@ final class HistoryCell: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onSelect?()
-        if event.clickCount == 2 { onEdit?() }
+        if event.clickCount >= 2 {
+            onEdit?()
+        }
     }
 
-    override func mouseUp(with event: NSEvent) {
-        if event.clickCount == 1 { onActivate?() }
+    override func mouseDragged(with event: NSEvent) {
+        let item = NSDraggingItem(pasteboardWriter: entry.url as NSURL)
+        item.setDraggingFrame(bounds.insetBy(dx: 8, dy: 8), contents: thumb)
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
     }
 
     override func rightMouseDown(with event: NSEvent) {
         onSelect?()
         let menu = NSMenu()
-        menu.addItem(ClosureMenuItem(title: "复制") { [weak self] in self?.onActivate?() })
-        menu.addItem(ClosureMenuItem(title: "标注…") { [weak self] in self?.onEdit?() })
-        menu.addItem(ClosureMenuItem(title: "贴到屏幕上") { [weak self] in self?.onPin?() })
+        menu.addItem(ClosureMenuItem(title: "复制 (⌘C)") { [weak self] in self?.onCopy?() })
+        if !GIFFile.isVideo(entry.url) {
+            if !GIFFile.isAnimated(entry.url) {
+                menu.addItem(ClosureMenuItem(title: "标注…") { [weak self] in self?.onEdit?() })
+            }
+            menu.addItem(ClosureMenuItem(title: "识别文字 (OCR)") { [weak self] in self?.onOCR?() })
+            menu.addItem(ClosureMenuItem(title: "贴到屏幕上") { [weak self] in self?.onPin?() })
+        }
         menu.addItem(ClosureMenuItem(title: "在访达中显示") { [weak self] in self?.onReveal?() })
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem(title: "移到废纸篓") { [weak self] in self?.onTrash?() })
@@ -364,7 +489,7 @@ final class HistoryCell: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let plate = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 9, yRadius: 9)
         if isSelected {
-            NSColor.systemBlue.withAlphaComponent(0.10).setFill()
+            NSColor.systemBlue.withAlphaComponent(0.12).setFill()
         } else if hovering {
             NSColor.quaternaryLabelColor.withAlphaComponent(0.10).setFill()
         } else {
@@ -387,26 +512,44 @@ final class HistoryCell: NSView {
         let box = NSRect(x: inset, y: inset,
                          width: bounds.width - inset * 2,
                          height: bounds.height - inset * 2 - labelHeight)
-        let image = item.thumb
-        let aspect = image.size.width / max(1, image.size.height)
-        var rect = box
-        if box.width / box.height > aspect {
-            rect.size.width = box.height * aspect
-            rect.origin.x = box.minX + (box.width - rect.width) / 2
+
+        if let image = thumb {
+            let aspect = image.size.width / max(1, image.size.height)
+            var rect = box
+            if box.width / box.height > aspect {
+                rect.size.width = box.height * aspect
+                rect.origin.x = box.minX + (box.width - rect.width) / 2
+            } else {
+                rect.size.height = box.width / aspect
+                rect.origin.y = box.minY + (box.height - rect.height) / 2
+            }
+
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).addClip()
+            NSGraphicsContext.current?.imageInterpolation = .high
+            image.draw(in: rect)
+            NSGraphicsContext.restoreGraphicsState()
         } else {
-            rect.size.height = box.width / aspect
-            rect.origin.y = box.minY + (box.height - rect.height) / 2
+            NSColor.quaternaryLabelColor.withAlphaComponent(0.25).setFill()
+            NSBezierPath(roundedRect: box.insetBy(dx: 6, dy: 6), xRadius: 5, yRadius: 5).fill()
         }
 
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).addClip()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: rect)
-        NSGraphicsContext.restoreGraphicsState()
+        if GIFFile.isAnimated(entry.url) || GIFFile.isVideo(entry.url) {
+            let tag = (GIFFile.isVideo(entry.url) ? "MP4" : "GIF") as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .bold),
+                .foregroundColor: NSColor.white
+            ]
+            let s = tag.size(withAttributes: attrs)
+            let p = CGRect(x: box.maxX - s.width - 10, y: box.minY + 3, width: s.width + 8, height: s.height + 4)
+            NSColor.black.withAlphaComponent(0.62).setFill()
+            NSBezierPath(roundedRect: p, xRadius: 3, yRadius: 3).fill()
+            tag.draw(at: NSPoint(x: p.minX + 4, y: p.minY + 2), withAttributes: attrs)
+        }
 
-        let name = item.url.lastPathComponent
+        let name = entry.url.lastPathComponent
             .replacingOccurrences(of: "Peg ", with: "")
-            .replacingOccurrences(of: ".\(item.url.pathExtension)", with: "")
+            .replacingOccurrences(of: ".\(entry.url.pathExtension)", with: "")
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 10),
             .foregroundColor: NSColor.secondaryLabelColor

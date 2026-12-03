@@ -1,18 +1,17 @@
 import AppKit
 
-/// The look of a pinned piece of text: a dark code window, the way a code
-/// screenshot tool presents a snippet. Colours follow the usual "one dark"
-/// family so pasted code and pasted terminal output both read well.
+/// The look of a pinned piece of text: a dark code window in the One Dark family
+/// so pasted code and terminal output read cleanly.
 enum CodeStyle {
     static let background = NSColor(calibratedRed: 0.114, green: 0.118, blue: 0.129, alpha: 1)
-    static let border = NSColor.white.withAlphaComponent(0.08)
+    static let border = NSColor.white.withAlphaComponent(0.10)
     static let plain = NSColor(calibratedRed: 0.84, green: 0.86, blue: 0.88, alpha: 1)
-    static let gutter = NSColor(calibratedWhite: 1, alpha: 0.22)
+    static let gutter = NSColor(calibratedWhite: 1, alpha: 0.25)
     static let keyword = NSColor(calibratedRed: 0.78, green: 0.53, blue: 0.86, alpha: 1)
     static let type = NSColor(calibratedRed: 0.34, green: 0.80, blue: 0.71, alpha: 1)
     static let string = NSColor(calibratedRed: 0.90, green: 0.62, blue: 0.48, alpha: 1)
     static let number = NSColor(calibratedRed: 0.83, green: 0.86, blue: 0.60, alpha: 1)
-    static let comment = NSColor(calibratedWhite: 1, alpha: 0.32)
+    static let comment = NSColor(calibratedRed: 0.48, green: 0.54, blue: 0.60, alpha: 1)
 
     static let trafficLights = [
         NSColor(calibratedRed: 1.00, green: 0.37, blue: 0.34, alpha: 1),
@@ -29,19 +28,41 @@ enum CodeStyle {
         return (font.ascender - font.descender + font.leading).rounded() + 3
     }
 
-    private static let keywords: Set<String> = [
-        "if", "else", "for", "while", "return", "func", "function", "class", "struct", "enum",
-        "import", "from", "let", "var", "const", "public", "private", "protected", "static",
-        "void", "int", "bool", "float", "double", "char", "self", "this", "new", "def",
-        "async", "await", "try", "catch", "throw", "switch", "case", "default", "break",
-        "continue", "guard", "defer", "nil", "null", "true", "false", "in", "init", "override",
-        "protocol", "extension", "typedef", "namespace", "template", "typename", "explicit",
-        "operator", "virtual", "inline", "sizeof", "using", "package", "end", "then", "do"
-    ]
+    private static let keywords: [String] = [
+        "if", "else", "elif", "for", "while", "return", "func", "function", "fn", "class",
+        "struct", "enum", "import", "export", "from", "let", "var", "const", "public", "private",
+        "protected", "internal", "fileprivate", "static", "final", "void", "int", "bool", "float",
+        "double", "char", "self", "super", "this", "new", "def", "lambda", "yield", "async",
+        "await", "try", "catch", "except", "finally", "throw", "throws", "raise", "switch",
+        "match", "case", "default", "break", "continue", "guard", "defer", "nil", "null", "None",
+        "true", "false", "True", "False", "in", "is", "as", "not", "and", "or", "with", "init",
+        "override", "protocol", "interface", "type", "typealias", "extension", "impl", "trait",
+        "mut", "pub", "use", "mod", "typedef", "namespace", "template", "typename", "explicit",
+        "operator", "virtual", "inline", "sizeof", "using", "package", "end", "then", "do",
+        "select", "where", "mutating", "nonisolated", "weak", "unowned"
+    ].sorted { $0.count > $1.count }
 
-    /// Applies colour on top of a plain attributed string. The rules are
-    /// deliberately simple: comments, strings, numbers, then keywords and
-    /// types — enough to make code look like code without pretending to parse it.
+    /// Single precompiled tokenizer regex so:
+    /// 1) Strings protect `//` inside URLs (`"https://..."` stays string-colored),
+    /// 2) Comments protect keywords/numbers inside comments,
+    /// 3) Zero regex recompilation on zoom ticks.
+    private static let tokenRegex: NSRegularExpression? = {
+        let kw = keywords.joined(separator: "|")
+        // Group 1: strings (double, single, backtick)
+        let strings = #"("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)"#
+        // Group 2: comments (/*...*/, //..., or shell/python #... not matching CSS hex colors)
+        let comments = #"(/\*[\s\S]*?\*/|//[^\n]*|(?:^|(?<=[\s(,;]))#(?!(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\b)[^\n]*)"#
+        // Group 3: numbers (hex or decimal)
+        let numbers = #"(\b0[xX][0-9A-Fa-f_]+\b|\b\d+(?:\.\d+)?\b)"#
+        // Group 4: keywords
+        let keywordGroup = "(\\b(?:\(kw))\\b)"
+        // Group 5: PascalCase types
+        let types = #"(\b[A-Z][A-Za-z0-9_]*\b)"#
+        let pattern = "\(strings)|\(comments)|\(numbers)|\(keywordGroup)|\(types)"
+        return try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines])
+    }()
+
+    /// Applies syntax highlighting in a single linear pass.
     static func highlight(_ code: String, size: CGFloat) -> NSAttributedString {
         let font = font(size: size)
         let paragraph = NSMutableParagraphStyle()
@@ -56,29 +77,27 @@ enum CodeStyle {
         ]
         let result = NSMutableAttributedString(string: code, attributes: base)
         let ns = code as NSString
-        // Above this size the regex sweeps cost more than they are worth: a
-        // 100k-line dump should still pin instantly, just in plain type.
-        guard ns.length <= 200_000 else { return result }
+        guard ns.length <= 200_000, let regex = tokenRegex else { return result }
 
-        func paint(_ pattern: String, _ colour: NSColor, options: NSRegularExpression.Options = []) {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return }
-            for match in regex.matches(in: code, range: NSRange(location: 0, length: ns.length)) {
-                result.addAttribute(.foregroundColor, value: colour, range: match.range)
+        let fullRange = NSRange(location: 0, length: ns.length)
+        regex.enumerateMatches(in: code, options: [], range: fullRange) { match, _, _ in
+            guard let match else { return }
+            let colour: NSColor
+            if match.range(at: 1).location != NSNotFound {
+                colour = string
+            } else if match.range(at: 2).location != NSNotFound {
+                colour = comment
+            } else if match.range(at: 3).location != NSNotFound {
+                colour = number
+            } else if match.range(at: 4).location != NSNotFound {
+                colour = keyword
+            } else if match.range(at: 5).location != NSNotFound {
+                colour = type
+            } else {
+                return
             }
+            result.addAttribute(.foregroundColor, value: colour, range: match.range)
         }
-
-        // Strings first, comments second: a `//` inside a string stays a
-        // string, which is the case that looks obviously wrong when missed.
-        paint(#""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'"#, string)
-        paint(#"//[^\n]*|#[^\n]*|/\*[\s\S]*?\*/"#, comment)
-        paint(#"\b\d+(\.\d+)?\b"#, number)
-        paint(#"\b[A-Z][A-Za-z0-9_]*\b"#, type)
-        // One pass for every keyword: sixty separate regex sweeps over a long
-        // paste is the difference between instant and a visible stall.
-        let sorted = keywords.sorted { $0.count > $1.count }
-        paint("\\b(?:" + sorted.joined(separator: "|") + ")\\b", keywordColour)
         return result
     }
-
-    private static var keywordColour: NSColor { Self.keyword }
 }

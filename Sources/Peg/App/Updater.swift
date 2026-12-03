@@ -75,6 +75,7 @@ final class Updater {
         request.timeoutInterval = 20
         request.setValue("Peg-\(currentVersion)", forHTTPHeaderField: "User-Agent")
         let session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
         let (_, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse,
               let location = http.value(forHTTPHeaderField: "Location"),
@@ -183,14 +184,21 @@ final class Updater {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let zip = dir.appendingPathComponent("Peg.zip")
         do {
-            let (data, _) = try await URLSession.shared.data(from: release.zip)
+            let (data, response) = try await URLSession.shared.data(from: release.zip)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw Failure.network("下载返回 HTTP \(http.statusCode)")
+            }
             try data.write(to: zip)
+        } catch let failure as Failure {
+            throw failure
         } catch {
             throw Failure.network(error.localizedDescription)
         }
         // ditto keeps the bundle intact, unlike a naive unzip of the archive's
-        // resource forks.
-        try run("/usr/bin/ditto", ["-x", "-k", zip.path, dir.path])
+        // resource forks. Run off the main actor so the UI stays responsive.
+        try await Task.detached(priority: .userInitiated) {
+            try Updater.runTool("/usr/bin/ditto", ["-x", "-k", zip.path, dir.path])
+        }.value
         guard let app = try FileManager.default
             .contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
             .first(where: { $0.pathExtension == "app" })
@@ -205,17 +213,21 @@ final class Updater {
     /// Hands the swap to a shell script: the running bundle cannot replace
     /// itself, and the script has to wait for this process to go away.
     private func swap(in app: URL) throws {
+        let targetBundle = Bundle.main.bundleURL.path.hasSuffix(".app")
+            ? Bundle.main.bundleURL.path
+            : "/Applications/Peg.app"
+        let tempRoot = app.deletingLastPathComponent().path
         let script = """
         #!/bin/sh
-        pid="$1"; src="$2"
-        dest="/Applications/Peg.app"; backup="/Applications/.Peg.app.old"
+        pid="$1"; src="$2"; dest="$3"; tmpdir="$4"
+        backup="${dest}.old"
         while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
         rm -rf "$backup"
         [ -d "$dest" ] && mv "$dest" "$backup"
         if cp -R "$src" "$dest"; then
             xattr -dr com.apple.quarantine "$dest" 2>/dev/null
             codesign --force --deep --sign - "$dest" >/dev/null 2>&1
-            rm -rf "$backup"
+            rm -rf "$backup" "$tmpdir"
         else
             rm -rf "$dest"
             [ -d "$backup" ] && mv "$backup" "$dest"
@@ -227,7 +239,8 @@ final class Updater {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [url.path, String(ProcessInfo.processInfo.processIdentifier), app.path]
+        process.arguments = [url.path, String(ProcessInfo.processInfo.processIdentifier),
+                             app.path, targetBundle, tempRoot]
         try process.run()
         NSApp.terminate(nil)
     }
@@ -242,7 +255,7 @@ final class Updater {
         }
     }
 
-    private func run(_ tool: String, _ arguments: [String]) throws {
+    nonisolated private static func runTool(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments

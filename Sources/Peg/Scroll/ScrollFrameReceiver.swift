@@ -3,7 +3,7 @@ import CoreVideo
 import ScreenCaptureKit
 import VideoToolbox
 
-/// Turns stream buffers into images off the main thread.
+/// Turns stream buffers into images on a dedicated background queue.
 final class ScrollFrameReceiver: NSObject, SCStreamOutput {
     let queue = DispatchQueue(label: "com.zhangshuohua.peg.scroll-frames", qos: .userInteractive)
     private let onImage: (CGImage, Double) -> Void
@@ -18,8 +18,6 @@ final class ScrollFrameReceiver: NSObject, SCStreamOutput {
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid, sampleBuffer.numSamples > 0 else { return }
 
-        // The stream also delivers idle, blank and started frames; stitching
-        // those would poison the join.
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int,
@@ -31,11 +29,8 @@ final class ScrollFrameReceiver: NSObject, SCStreamOutput {
         var image: CGImage?
         VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &image)
         guard let image else { return }
-        // ScreenCaptureKit can deliver frames out of order; the presentation
-        // timestamp is what lets the stitcher drop the stale ones.
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let seconds = time.isValid ? CMTimeGetSeconds(time) : 0
-        let handler = onImage
-        DispatchQueue.main.async { handler(image, seconds) }
+        onImage(image, seconds)
     }
 }

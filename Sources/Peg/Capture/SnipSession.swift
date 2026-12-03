@@ -10,30 +10,26 @@ final class SnipSession {
     enum Finish {
         case copyAndSave
         case pin
+        case ocr
     }
 
-    /// Two hotkeys, two behaviours, no setting to remember: one frames and
-    /// saves straight away, the other keeps the selection and puts the drawing
-    /// tools under it.
     enum Mode {
-        case direct   // ⌃⌥X: release the mouse, it is already copied and saved
-        case markup   // ⌃⌥A: tools appear, ⏎ when done
-        case record   // ⌃⌥G: the region becomes a GIF recorder
+        case direct   // ⌥Q: release the mouse, it is already copied and saved
+        case markup   // ⌥1: tools appear, ⏎ when done
+        case record   // ⌃⌥G: the region becomes a GIF / MP4 recorder
         case scroll   // ⌃⌥L: drag a region and the scroll capture starts
     }
 
     private(set) var isActive = false
     private(set) var mode: Mode = .markup
-    /// `beginDemo` draws a fabricated screen; window lookup must stay off then,
-    /// or the overlay would outline whatever is really on the desktop.
     private var isDemo = false
     private var windows: [SelectionWindow] = []
     private var shots: [CGDirectDisplayID: Shot] = [:]
     private var samplers: [CGDirectDisplayID: PixelSampler] = [:]
+    private var windowSnapshot: WindowSnapshot?
 
     /// Selection state is kept for one screen at a time, in that screen's own
-    /// top-left-origin points. Dragging across displays is deliberately not
-    /// supported: it would need mixed scale factors composited into one image.
+    /// top-left-origin points.
     private var activeScreen: NSScreen?
     private var anchor: CGPoint?
     private var current: CGPoint?
@@ -44,54 +40,71 @@ final class SnipSession {
     private(set) var windowHover: CGRect?
     private var windowClick: CGPoint?
     private var hoverTimer: Timer?
+    private var lastPolledMouse: CGPoint?
 
-    /// Marks made on the frozen screen, in screen points. Nothing is cropped,
-    /// copied or saved until the snip is finished — so what you paste is exactly
-    /// what you were looking at.
+    /// Marks made on the frozen screen, in screen points.
     private(set) var shapes: [AnnotationShape] = []
     private var draftShape: AnnotationShape?
+    private var undoStack: [[AnnotationShape]] = []
+    private var redoStack: [[AnnotationShape]] = []
+    private let maxUndoDepth = 60
+
     /// Replay history: older captures on this display, newest first. `-1` is
     /// the live frame the snip started from.
     private var historyEntries: [SessionStore.Entry] = []
     private var historyIndex: Int = -1
     private var liveShot: Shot?
-    /// The live capture's own selection, put back when the history walks forward
-    /// past the newest entry.
     private var liveSelection: (CGPoint, CGPoint)?
-    /// The mark the size controls act on. A freshly drawn mark selects itself,
-    /// and clicking an older one selects that instead — so the wheel always
-    /// changes what the user is looking at, never whatever happened to be drawn
-    /// last.
-    private(set) var selectedShape: Int?
+
+    /// The mark the size/colour controls act on, identified by stable UUID so
+    /// insertions or deletions never shift the selection onto the wrong shape.
+    private(set) var selectedShapeID: UUID?
+    /// While a caption is being re-edited its own mark is drawn by the editor.
+    var suppressedShapeID: UUID?
     /// Set while a caption is being typed: the size controls belong to the box
     /// on screen, not to a mark behind it.
     var isEditingCaption = false
+
     private(set) var tool: AnnotationTool?
     var color: NSColor = .systemRed
     var lineWidth: CGFloat = 4
-    /// Type size for the next caption. Kept apart from `lineWidth` so switching
-    /// between the pen and the text tool does not drag the other value along.
     var textSize: CGFloat = 26
 
     var isDrafting: Bool { draftShape != nil }
+    var canUndo: Bool { draftShape != nil || !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
 
-    /// Drawn marks, plus the one under the pointer right now.
-    /// While a caption is being re-edited its own mark is drawn by the editor,
-    /// so the shape hides: drawing both stacked them into a doubled, bolder
-    /// ghost.
-    var suppressedShape: Int?
+    var selectedShapeIndex: Int? {
+        guard let id = selectedShapeID else { return nil }
+        return shapes.firstIndex { $0.id == id }
+    }
 
     var visibleShapes: [AnnotationShape] {
-        var list = shapes
-        if let index = suppressedShape, index < list.count { list.remove(at: index) }
+        var list = suppressedShapeID == nil
+            ? shapes
+            : shapes.filter { $0.id != suppressedShapeID }
         if let draftShape { list.append(draftShape) }
         return list
     }
 
+    /// Size label for the action bar, reflecting either the active caption,
+    /// the selected shape, or the active tool.
+    var activeSizeLabel: String {
+        if isEditingCaption || tool == .text {
+            return "字号 \(Int(textSize))"
+        }
+        if let index = selectedShapeIndex {
+            let shape = shapes[index]
+            if shape.tool == .text { return "字号 \(Int(shape.fontSize))" }
+            return "粗细 \(Int(shape.lineWidth))"
+        }
+        return "粗细 \(Int(lineWidth))"
+    }
+
     // MARK: - Start / stop
 
-    /// The snip hotkey does double duty: while a scroll capture is running it
-    /// finishes that instead of starting a new snip.
+    /// The snip hotkey does double duty: while a recording or scroll capture is
+    /// running it finishes that instead of starting a new snip.
     func hotKeyPressed(mode: Mode = .markup) {
         DebugLog.log("hotkey mode=\(mode) recording=\(Recorder.shared.isRecording) scroll=\(ScrollSession.shared.isActive) active=\(isActive) perm=\(Permissions.hasScreenRecording)")
         if Recorder.shared.isRecording {
@@ -105,8 +118,6 @@ final class SnipSession {
         begin(mode: mode, includeSelf: NSEvent.modifierFlags.contains(.shift))
     }
 
-    /// `includeSelf` keeps Peg's own windows in the frozen frame, for shooting
-    /// the clothesline or a pin when reporting a problem with Peg itself.
     func begin(mode: Mode = .markup, includeSelf: Bool = false) {
         guard !isActive else { return }
         guard Permissions.ensure() else { return }
@@ -114,17 +125,20 @@ final class SnipSession {
         self.mode = mode
         let keepSelf = includeSelf || Prefs.captureSelf
         DebugLog.log("snip begin mode=\(mode) self=\(keepSelf)")
+        let shelfWasVisible = Shelf.shared.isVisible
         if !keepSelf {
             Shelf.shared.hideNow(animated: false)
         }
 
         Task { @MainActor in
-            // Only wait for the line to slide away when it is actually up.
-            if !keepSelf, Shelf.shared.isVisible {
-                try? await Task.sleep(nanoseconds: 70_000_000)
+            if !keepSelf, shelfWasVisible {
+                try? await Task.sleep(nanoseconds: 45_000_000)
             }
+            // Snapshot visible window frames once right alongside screen capture.
+            let snapshot = WindowFinder.snapshot(includeSelf: keepSelf)
             do {
                 let shots = try await Capture.allDisplays(includeSelf: keepSelf)
+                self.windowSnapshot = snapshot
                 present(shots)
             } catch {
                 isActive = false
@@ -133,8 +147,6 @@ final class SnipSession {
         }
     }
 
-    /// Development only: draw the whole selection UI over a synthetic screen so
-    /// it can be reviewed without the Screen Recording permission.
     func beginDemo() {
         guard !isActive else { return }
         isActive = true
@@ -159,8 +171,7 @@ final class SnipSession {
             current = CGPoint(x: 980, y: 760)
         }
         for window in windows {
-            // Inside the selection, so the magnifier does not sit on the toolbar.
-            (window.contentView as? SelectionView)?.demoCursor = CGPoint(x: 1178, y: 402)
+            window.selectionView.demoCursor = CGPoint(x: 1178, y: 402)
         }
 
         if ProcessInfo.processInfo.environment["PEG_DEMO_SCROLL"] == "1" {
@@ -171,34 +182,45 @@ final class SnipSession {
         redraw()
     }
 
-    /// The window under the pointer is found by polling, not by waiting for a
-    /// mouse-move: press the hotkey and click straight away (no pointer motion
-    /// at all) and it still grabs the window you were looking at.
+    /// Lightweight initial hover poller: catches the window under the cursor
+    /// even if the user never moves the mouse after pressing the hotkey, and
+    /// skips redraws whenever the pointer has not moved. Stops automatically
+    /// once a selection exists.
     private func startHoverPolling() {
         stopHoverPolling()
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.09, repeats: true) { [weak self] _ in
+        lastPolledMouse = nil
+        pollPointer()
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.pollPointer() }
         }
-        pollPointer()
+        timer.tolerance = 0.04
+        RunLoop.main.add(timer, forMode: .common)
+        hoverTimer = timer
     }
 
     private func stopHoverPolling() {
         hoverTimer?.invalidate()
         hoverTimer = nil
+        lastPolledMouse = nil
     }
 
     private func pollPointer() {
-        // In demo mode the pointer position is fabricated; polling the real
-        // cursor would drag the magnifier to wherever the mouse happens to be.
         guard isActive, !isDemo else { return }
+        if anchor != nil {
+            stopHoverPolling()
+            return
+        }
         let mouse = NSEvent.mouseLocation
+        if let last = lastPolledMouse, abs(last.x - mouse.x) < 0.5, abs(last.y - mouse.y) < 0.5 {
+            return
+        }
+        lastPolledMouse = mouse
         guard let screen = Displays.underMouse(),
-              let window = windows.first(where: { $0.frame.contains(mouse) }),
-              let view = window.contentView as? SelectionView
+              let window = windows.first(where: { $0.frame.contains(mouse) })
         else { return }
         let local = CGPoint(x: mouse.x - screen.frame.minX,
                             y: screen.frame.maxY - mouse.y)
-        view.followPointer(local)
+        window.selectionView.followPointer(local)
     }
 
     private func present(_ shots: [CGDirectDisplayID: Shot]) {
@@ -208,10 +230,7 @@ final class SnipSession {
         }
 
         for shot in shots.values {
-            let window = SelectionWindow(screen: shot.screen)
-            let view = SelectionView(shot: shot, sampler: samplers[shot.displayID])
-            view.session = self
-            window.contentView = view
+            let window = SelectionWindow(shot: shot, sampler: samplers[shot.displayID], session: self)
             window.setFrame(shot.screen.frame, display: false)
             window.orderFrontRegardless()
             windows.append(window)
@@ -226,7 +245,7 @@ final class SnipSession {
         let mouse = NSEvent.mouseLocation
         let target = windows.first { $0.frame.contains(mouse) } ?? windows.first
         target?.makeKeyAndOrderFront(nil)
-        if let view = target?.contentView {
+        if let view = target?.selectionView {
             target?.makeFirstResponder(view)
         }
     }
@@ -241,6 +260,7 @@ final class SnipSession {
         windows.removeAll()
         shots.removeAll()
         samplers.removeAll()
+        windowSnapshot = nil
         activeScreen = nil
         anchor = nil
         current = nil
@@ -249,6 +269,15 @@ final class SnipSession {
         windowClick = nil
         shapes.removeAll()
         draftShape = nil
+        undoStack.removeAll()
+        redoStack.removeAll()
+        historyEntries.removeAll()
+        historyIndex = -1
+        liveShot = nil
+        liveSelection = nil
+        selectedShapeID = nil
+        suppressedShapeID = nil
+        isEditingCaption = false
         tool = nil
         mode = .markup
         isDemo = false
@@ -259,13 +288,10 @@ final class SnipSession {
 
     // MARK: - Geometry
 
-    /// The magnifier follows the pointer until a drag starts somewhere.
     func allowsMagnifier(on screen: NSScreen) -> Bool {
         activeScreen == nil || activeScreen === screen
     }
 
-    /// Replaces the selection from a rectangle in view points. Used by the
-    /// overlay's move and corner handles.
     func setSelection(_ rect: CGRect) {
         anchor = CGPoint(x: rect.minX, y: rect.minY)
         current = CGPoint(x: rect.maxX, y: rect.maxY)
@@ -283,13 +309,25 @@ final class SnipSession {
         return clipped.isNull ? nil : clipped
     }
 
+    func selectAll() {
+        guard let screen = activeScreen ?? Displays.underMouse() ?? NSScreen.main else { return }
+        activeScreen = screen
+        anchor = .zero
+        current = CGPoint(x: screen.frame.width, y: screen.frame.height)
+        hoverScreen = nil
+        windowHover = nil
+        stopHoverPolling()
+        redraw()
+    }
+
     // MARK: - Mouse
 
-    /// Called on every pointer move while nothing is selected yet.
     func updateHover(on screen: NSScreen, at point: CGPoint) {
         guard anchor == nil, !isDemo else { return }
-        let rect = WindowFinder.windowRect(atLocalPoint: point, on: screen)
-        if rect != windowHover { DebugLog.log("hover \(point.x),\(point.y) -> \(rect.map { "\($0)" } ?? "nil")") }
+        let rect = windowSnapshot?.windowRect(atLocalPoint: point, on: screen)
+        if rect != windowHover {
+            DebugLog.log("hover \(point.x),\(point.y) -> \(rect.map { "\($0)" } ?? "nil")")
+        }
         if hoverScreen !== screen || rect != windowHover {
             hoverScreen = screen
             windowHover = rect
@@ -297,7 +335,15 @@ final class SnipSession {
         }
     }
 
-    // MARK: - Marks
+    // MARK: - Undo / Redo & Marks
+
+    private func pushUndo() {
+        undoStack.append(shapes)
+        if undoStack.count > maxUndoDepth {
+            undoStack.removeFirst(undoStack.count - maxUndoDepth)
+        }
+        redoStack.removeAll()
+    }
 
     func setTool(_ newTool: AnnotationTool?) {
         tool = newTool
@@ -305,57 +351,124 @@ final class SnipSession {
         redraw()
     }
 
-    func undo() {
-        if draftShape != nil {
-            draftShape = nil
-        } else if !shapes.isEmpty {
-            shapes.removeLast()
-            if let selected = selectedShape, selected >= shapes.count { selectedShape = nil }
+    func setColor(_ newColor: NSColor) {
+        color = newColor
+        if !isEditingCaption, let index = selectedShapeIndex {
+            pushUndo()
+            shapes[index].color = newColor
         }
         redraw()
     }
 
-    /// Which mark sits under `point`, newest first.
-    func shapeIndex(at point: CGPoint) -> Int? {
-        for (index, shape) in shapes.enumerated().reversed() {
-            let hit = shape.tool == .text
-                ? textBounds(shape).insetBy(dx: -6, dy: -6)
-                : shape.rect.insetBy(dx: -6, dy: -6)
-            if hit.contains(point) { return index }
+    func undo() {
+        if draftShape != nil {
+            draftShape = nil
+            redraw()
+            return
+        }
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(shapes)
+        shapes = previous
+        if let id = selectedShapeID, !shapes.contains(where: { $0.id == id }) {
+            selectedShapeID = nil
+        }
+        redraw()
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(shapes)
+        shapes = next
+        if let id = selectedShapeID, !shapes.contains(where: { $0.id == id }) {
+            selectedShapeID = nil
+        }
+        redraw()
+    }
+
+    func shape(withID id: UUID) -> AnnotationShape? {
+        shapes.first { $0.id == id }
+    }
+
+    /// Which mark sits under `point`, newest first, using geometry-accurate hit testing.
+    func shapeID(at point: CGPoint, imageSize: CGSize) -> UUID? {
+        for shape in shapes.reversed() {
+            let tBounds = shape.tool == .text ? AnnotationRenderer.textBounds(for: shape, imageSize: imageSize) : nil
+            if shape.hitTest(point, textBounds: tBounds) {
+                return shape.id
+            }
         }
         return nil
     }
 
-    /// Bounds of a mark, for the outline that shows what the size controls will
-    /// change.
-    func bounds(of index: Int) -> CGRect? {
-        guard index >= 0, index < shapes.count else { return nil }
-        let shape = shapes[index]
-        return shape.tool == .text ? textBounds(shape) : shape.rect
+    func textShapeID(at point: CGPoint, imageSize: CGSize) -> UUID? {
+        for shape in shapes.reversed() where shape.tool == .text {
+            let tBounds = AnnotationRenderer.textBounds(for: shape, imageSize: imageSize)
+            if shape.hitTest(point, textBounds: tBounds) {
+                return shape.id
+            }
+        }
+        return nil
     }
 
-    func select(_ index: Int?) {
-        selectedShape = index
+    func bounds(of id: UUID, imageSize: CGSize) -> CGRect? {
+        guard let shape = shapes.first(where: { $0.id == id }) else { return nil }
+        return shape.tool == .text
+            ? AnnotationRenderer.textBounds(for: shape, imageSize: imageSize)
+            : shape.rect
+    }
+
+    func textRect(for id: UUID, imageSize: CGSize) -> CGRect? {
+        guard let shape = shapes.first(where: { $0.id == id && $0.tool == .text }) else { return nil }
+        return AnnotationRenderer.textBounds(for: shape, imageSize: imageSize)
+    }
+
+    func select(_ id: UUID?) {
+        selectedShapeID = id
+        if let index = selectedShapeIndex {
+            let shape = shapes[index]
+            if shape.tool == .text {
+                textSize = shape.fontSize
+            } else {
+                lineWidth = shape.lineWidth
+            }
+        }
         redraw()
     }
 
     func deleteSelected() {
-        guard let index = selectedShape, index < shapes.count else { return }
+        guard let index = selectedShapeIndex else { return }
+        pushUndo()
         shapes.remove(at: index)
-        selectedShape = nil
+        selectedShapeID = nil
         redraw()
     }
 
-    func updateText(at index: Int, with text: String) {
-        guard index >= 0, index < shapes.count else { return }
+    func updateText(id: UUID, with text: String, fontSize: CGFloat, textWidth: CGFloat) {
+        guard let index = shapes.firstIndex(where: { $0.id == id }) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        pushUndo()
         if trimmed.isEmpty {
             shapes.remove(at: index)
-            selectedShape = nil
+            if selectedShapeID == id { selectedShapeID = nil }
         } else {
             shapes[index].text = trimmed
-            selectedShape = index
+            shapes[index].fontSize = fontSize
+            shapes[index].textWidth = textWidth
+            shapes[index].color = color
+            selectedShapeID = id
         }
+        redraw()
+    }
+
+    func addNumber(at point: CGPoint) {
+        pushUndo()
+        let next = (shapes.filter { $0.tool == .number }.map(\.number).max() ?? 0) + 1
+        var shape = AnnotationShape(tool: .number, color: color, lineWidth: lineWidth)
+        shape.start = point
+        shape.end = point
+        shape.number = next
+        shapes.append(shape)
+        selectedShapeID = shape.id
         redraw()
     }
 
@@ -372,16 +485,17 @@ final class SnipSession {
         redraw()
     }
 
-    func updateShape(to point: CGPoint) {
+    func updateShape(to point: CGPoint, constrained: Bool = false) {
         guard var shape = draftShape else { return }
         if shape.tool == .pen || shape.tool == .marker {
-            // Drop samples that are closer than a point: they only cost redraws.
             if let last = shape.points.last, hypot(point.x - last.x, point.y - last.y) < 1.2 {
                 return
             }
             shape.points.append(point)
         } else {
-            shape.end = point
+            shape.end = constrained
+                ? AnnotationShape.constrainedEnd(from: shape.start, to: point, tool: shape.tool)
+                : point
         }
         draftShape = shape
         redraw()
@@ -391,29 +505,60 @@ final class SnipSession {
         guard let shape = draftShape else { return }
         draftShape = nil
         if !shape.isDegenerate {
+            pushUndo()
             shapes.append(shape)
-            // What was just drawn is what the size controls should move.
-            selectedShape = shapes.count - 1
+            selectedShapeID = shape.id
         }
         DebugLog.log("endShape tool=\(shape.tool) degenerate=\(shape.isDegenerate) count=\(shapes.count) rect=\(shape.rect)")
         redraw()
     }
 
-    func addText(_ text: String, at point: CGPoint) {
+    func addText(_ text: String, at point: CGPoint, textWidth: CGFloat) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        pushUndo()
         var shape = AnnotationShape(tool: .text, color: color, lineWidth: lineWidth)
         shape.start = point
         shape.end = point
         shape.text = trimmed
         shape.fontSize = textSize
+        shape.textWidth = textWidth
         shapes.append(shape)
-        selectedShape = shapes.count - 1
+        selectedShapeID = shape.id
         redraw()
     }
 
-    /// Burn the marks into the cropped capture. Both the clipboard and the pin
-    /// come through here, so they can never disagree.
+    func beginMoveShape() {
+        pushUndo()
+    }
+
+    func moveShape(id: UUID, by delta: CGSize) {
+        guard let index = shapes.firstIndex(where: { $0.id == id }) else { return }
+        shapes[index].start.x += delta.width
+        shapes[index].start.y += delta.height
+        shapes[index].end.x += delta.width
+        shapes[index].end.y += delta.height
+        shapes[index].points = shapes[index].points.map {
+            CGPoint(x: $0.x + delta.width, y: $0.y + delta.height)
+        }
+        redraw()
+    }
+
+    /// Nudges the selected shape (or the selection frame) with arrow keys.
+    func nudge(dx: CGFloat, dy: CGFloat) {
+        if let id = selectedShapeID {
+            pushUndo()
+            moveShape(id: id, by: CGSize(width: dx, height: dy))
+            return
+        }
+        guard let screen = activeScreen, let rect = selection(on: screen) else { return }
+        let limit = CGRect(origin: .zero, size: screen.frame.size)
+        let moved = rect.offsetBy(dx: dx, dy: dy)
+        let x = min(max(moved.minX, limit.minX), max(limit.minX, limit.maxX - moved.width))
+        let y = min(max(moved.minY, limit.minY), max(limit.minY, limit.maxY - moved.height))
+        setSelection(CGRect(x: x, y: y, width: moved.width, height: moved.height))
+    }
+
     private func flatten(_ image: CGImage, selection: CGRect, scale: CGFloat) -> CGImage {
         guard !shapes.isEmpty else { return image }
         let marks = shapes.map { $0.transformed(scale: scale, offset: selection.origin) }
@@ -423,14 +568,13 @@ final class SnipSession {
     func mouseDown(on screen: NSScreen, at point: CGPoint) {
         DebugLog.log("session.mouseDown \(point) hover=\(windowHover.map { "\($0)" } ?? "nil") anchor=\(String(describing: anchor))")
         if anchor == nil, let rect = windowHover, rect.contains(point) {
-            // One click grabs the whole window; dragging from here still makes
-            // a free selection instead.
             activeScreen = screen
             anchor = CGPoint(x: rect.minX, y: rect.minY)
             current = CGPoint(x: rect.maxX, y: rect.maxY)
             windowClick = point
             hoverScreen = nil
             windowHover = nil
+            stopHoverPolling()
             redraw()
             return
         }
@@ -438,13 +582,13 @@ final class SnipSession {
         activeScreen = screen
         anchor = point
         current = point
+        stopHoverPolling()
         redraw()
     }
 
     func mouseDragged(on screen: NSScreen, at point: CGPoint) {
         guard activeScreen === screen, anchor != nil else { return }
         if let origin = windowClick {
-            // Moved far enough to mean "I want to drag a rectangle myself".
             guard hypot(point.x - origin.x, point.y - origin.y) > 4 else { return }
             windowClick = nil
             anchor = origin
@@ -455,15 +599,14 @@ final class SnipSession {
 
     func mouseUp(on screen: NSScreen, at point: CGPoint) {
         guard activeScreen === screen, anchor != nil else { return }
-        if windowClick != nil {
-            // A click on a window keeps the whole window: the release point is
-            // only used when it was an actual drag.
+        let wasWindowClick = windowClick != nil
+        if wasWindowClick {
             windowClick = nil
-            if mode == .direct { commit(.copyAndSave) }
-            return
+        } else {
+            current = point
         }
-        current = point
         redraw()
+
         if mode == .record, let rect = selection(on: screen), rect.width >= 8, rect.height >= 8 {
             dismiss()
             Task { @MainActor in
@@ -471,8 +614,6 @@ final class SnipSession {
             }
             return
         }
-        // Long capture is a mode of its own now: dragging a region and letting
-        // go starts it, instead of selecting first and then remembering L.
         if mode == .scroll, let rect = selection(on: screen), rect.width >= 16, rect.height >= 16 {
             beginScroll()
             return
@@ -484,15 +625,13 @@ final class SnipSession {
 
     // MARK: - Debug input
 
-    /// PEG_DEBUG=1 test hook: synthesise the AppKit callbacks directly instead of
-    /// posting system events, so automation cannot leak keystrokes to other apps.
     func debugEvent(_ kind: String, _ points: [CGPoint]) {
         guard isActive, let firstPoint = points.first,
               let window = windows.first(where: {
                   $0.frame.contains(firstPoint) || $0.frame.contains(points.last ?? firstPoint)
-              }),
-              let view = window.contentView as? SelectionView
+              })
         else { DebugLog.log("debugEvent: no window for \(points)"); return }
+        let view = window.selectionView
 
         func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent? {
             NSEvent.mouseEvent(with: type,
@@ -537,60 +676,40 @@ final class SnipSession {
         window.sendEvent(event)
     }
 
-    /// Debug channel: drop a caption into the current snip, so the rendered
-    /// result can be checked without typing into the overlay.
     func debugAddText(_ text: String) {
         guard let screen = activeScreen, let rect = selection(on: screen) else { return }
-        addText(text, at: CGPoint(x: rect.minX + 20, y: rect.minY + 20))
+        addText(text, at: CGPoint(x: rect.minX + 20, y: rect.minY + 20), textWidth: 460)
     }
 
     func debugType(_ text: String) {
-        // Prefer the open caption: when another app holds focus the window is
-        // not key, and the field editor path below would find nothing.
-        if let editor = windows.compactMap({ ($0.contentView as? SelectionView)?.currentTextEditor }).first {
+        if let editor = windows.compactMap({ $0.selectionView.currentTextEditor }).first {
             editor.insertText(text, replacementRange: editor.selectedRange())
             DebugLog.log("debugType into caption")
             return
         }
         guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first else { return }
-        DebugLog.log("debugType responder=\(String(describing: window.firstResponder))")
         if let editor = window.firstResponder as? NSTextView {
             editor.insertText(text, replacementRange: editor.selectedRange())
-        } else {
-            DispatchQueue.main.async {
-                let current = String(describing: window.firstResponder)
-                DebugLog.log("debugType: no text editor, responder=\(current)")
-            }
         }
     }
 
     private func redraw() {
         for window in windows {
-            window.contentView?.needsDisplay = true
+            window.selectionView.needsDisplay = true
         }
     }
 
     // MARK: - Keyboard
 
-    /// The two replay keys, compared on key code and device-independent
-    /// modifiers. They are stored like every other shortcut but are never
-    /// registered as global hot keys — they only act inside a snip.
     private func matches(_ shortcut: Shortcut, _ event: NSEvent) -> Bool {
         guard event.keyCode == UInt16(truncatingIfNeeded: shortcut.keyCode) else { return false }
         var flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        // A bare key binding is the same key with or without ⇧. `<` and `,` are
-        // one physical key, and the settings show the angle bracket, so the key
-        // has to answer to both spellings.
         if shortcut.modifiers == 0 { flags.remove(.shift) }
         return Shortcut.carbonModifiers(from: flags) == shortcut.modifiers
     }
 
-    /// Walks the replay history. `-1` is the live capture, so stepping newer
-    /// past the newest entry returns to what was on screen.
     func historyStep(older: Bool) {
         if historyEntries.isEmpty { historyEntries = SessionStore.entries() }
-        // A freshly opened snip has no active screen until the pointer has been
-        // used, so fall back to the screen under it.
         guard let screen = activeScreen ?? Displays.underMouse(),
               let displayID = Displays.id(of: screen) else { return }
         activeScreen = screen
@@ -609,7 +728,9 @@ final class SnipSession {
             current = liveSelection?.1
             liveSelection = nil
             shapes = []
-            selectedShape = nil
+            undoStack.removeAll()
+            redoStack.removeAll()
+            selectedShapeID = nil
             redraw()
             DebugLog.log("history: back to the live frame")
             return
@@ -622,24 +743,31 @@ final class SnipSession {
         apply(shot: Shot(displayID: displayID, screen: screen, image: image))
         historyIndex = next
         let box = meta.selection
-        anchor = CGPoint(x: box[0], y: box[1])
-        current = CGPoint(x: box[0] + box[2], y: box[1] + box[3])
+        if box.count == 4 {
+            anchor = CGPoint(x: box[0], y: box[1])
+            current = CGPoint(x: box[0] + box[2], y: box[1] + box[3])
+        }
         shapes = meta.shapes.map(SessionStore.shape(from:))
-        selectedShape = nil
+        undoStack.removeAll()
+        redoStack.removeAll()
+        selectedShapeID = nil
         redraw()
         DebugLog.log("history: showing entry \(next) shapes=\(shapes.count)")
     }
 
+    /// Replaces the shot ONLY on the display whose displayID matches.
     private func apply(shot: Shot) {
         shots[shot.displayID] = shot
         let sampler = PixelSampler(shot.image)
         samplers[shot.displayID] = sampler
-        for window in windows {
-            (window.contentView as? SelectionView)?.replaceShot(shot, sampler: sampler)
+        for window in windows where window.selectionView.shot.displayID == shot.displayID {
+            window.replaceShot(shot, sampler: sampler)
         }
     }
 
     func keyDown(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
         if matches(ShortcutStore.shortcut(for: .historyPrevious), event) {
             historyStep(older: true)
             return true
@@ -648,37 +776,76 @@ final class SnipSession {
             historyStep(older: false)
             return true
         }
-        if mode == .markup, event.modifierFlags.contains(.command),
-           event.charactersIgnoringModifiers?.lowercased() == "z" {
-            undo()
-            return true
+        if mods.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "z":
+                if mode == .markup {
+                    if mods.contains(.shift) { redo() } else { undo() }
+                    return true
+                }
+            case "c":
+                commit(.copyAndSave)
+                return true
+            case "a":
+                selectAll()
+                return true
+            default:
+                break
+            }
         }
-        if mode == .markup,
+
+        // Arrow keys nudge the selected shape or the selection box.
+        let step: CGFloat = mods.contains(.shift) ? 10 : 1
+        switch event.keyCode {
+        case 123: nudge(dx: -step, dy: 0); return true
+        case 124: nudge(dx: step, dy: 0); return true
+        case 125: nudge(dx: 0, dy: step); return true
+        case 126: nudge(dx: 0, dy: -step); return true
+        default: break
+        }
+
+        // Plain single-key tool shortcuts (when no Cmd/Ctrl/Option is held).
+        if mode == .markup, mods.subtracting(.shift).isEmpty,
            let typed = event.charactersIgnoringModifiers, typed.count == 1,
            let tool = AnnotationTool.tool(forKey: typed) {
             setTool(tool)
             return true
         }
+
         switch event.keyCode {
-        case 53: // esc: leave the tool first, then leave the snip
+        case 53: // Esc: leave tool -> clear selected shape -> cancel snip
             if tool != nil {
                 setTool(nil)
+            } else if selectedShapeID != nil {
+                select(nil)
             } else {
                 cancel()
             }
             return true
-        case 36, 76: // return, enter
+        case 36, 76: // Return, Enter
             commit(.copyAndSave)
             return true
-        case 49: // space: first tool, so the keyboard-only path still works
+        case 49: // Space: first tool
             if mode == .markup { setTool(.rect) }
             return true
-        case 35: // p
-            commit(.pin)
-            return true
-        case 37: // l
-            beginScroll()
-            return true
+        case 35: // P: pin
+            if mods.subtracting(.shift).isEmpty {
+                commit(.pin)
+                return true
+            }
+            return false
+        case 14: // E: extract text (OCR)
+            if mods.subtracting(.shift).isEmpty {
+                commit(.ocr)
+                return true
+            }
+            return false
+        case 37: // L: scroll capture
+            if mods.subtracting(.shift).isEmpty {
+                beginScroll()
+                return true
+            }
+            return false
         case 33: // [
             adjustSize(-1)
             return true
@@ -690,19 +857,21 @@ final class SnipSession {
         }
     }
 
-    /// `[` and `]` step the size of whatever the active tool draws: stroke width
-    /// for the drawing tools, type size for the text tool.
-    /// Steps the size of the selected mark; with nothing selected it steps the
-    /// value the next mark will use. A caption being typed always counts as
-    /// selected, because that is the box the user is looking at.
     func adjustSize(_ direction: CGFloat) {
-        if let index = selectedShape, index < shapes.count {
+        if isEditingCaption {
+            textSize = min(96, max(12, textSize + direction * 4))
+            redraw()
+            return
+        }
+        if let index = selectedShapeIndex {
             if shapes[index].tool == .text {
-                textSize = min(96, max(12, textSize + direction * 4))
-                shapes[index].fontSize = textSize
+                let updated = min(96, max(12, shapes[index].fontSize + direction * 4))
+                shapes[index].fontSize = updated
+                textSize = updated
             } else {
-                lineWidth = min(24, max(1, lineWidth + direction))
-                shapes[index].lineWidth = lineWidth
+                let updated = min(24, max(1, shapes[index].lineWidth + direction))
+                shapes[index].lineWidth = updated
+                lineWidth = updated
             }
             redraw()
             return
@@ -715,96 +884,71 @@ final class SnipSession {
         redraw()
     }
 
-    // MARK: - Moving a caption
-
-    /// The text mark under `point`, newest first, in view points. Captions used
-    /// to be nailed down the moment they were placed.
-    func textShapeIndex(at point: CGPoint) -> Int? {
-        for (index, shape) in shapes.enumerated().reversed() where shape.tool == .text {
-            if textBounds(shape).insetBy(dx: -6, dy: -6).contains(point) { return index }
-        }
-        return nil
-    }
-
-    private func textBounds(_ shape: AnnotationShape) -> CGRect {
-        let font = NSFont.systemFont(ofSize: max(8, shape.fontSize), weight: .semibold)
-        let attributes: [NSAttributedString.Key: Any] = [.font: font]
-        // Measure the way the renderer draws, line breaks included, so the grab
-        // area matches a multi-line caption.
-        let single = (shape.text as NSString).size(withAttributes: attributes)
-        let measured = (shape.text as NSString).boundingRect(
-            with: CGSize(width: max(40, single.width), height: .greatestFiniteMagnitude),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: attributes)
-        return CGRect(x: shape.start.x, y: shape.start.y,
-                      width: max(8, ceil(measured.width)),
-                      height: max(shape.fontSize * 1.4, ceil(measured.height) + 2))
-    }
-
-    /// Bounds of the caption at `index`, in view points: the overlay outlines it
-    /// so that a placed caption reads as something that can be picked up.
-    func textRect(at index: Int) -> CGRect? {
-        guard index >= 0, index < shapes.count, shapes[index].tool == .text else { return nil }
-        return textBounds(shapes[index])
-    }
-
-    /// Moves any mark, not just captions: dragging a rect or an arrow is the
-    /// obvious way to fix where it landed.
-    func moveShape(at index: Int, by delta: CGSize) {
-        guard index >= 0, index < shapes.count else { return }
-        shapes[index].start.x += delta.width
-        shapes[index].start.y += delta.height
-        shapes[index].end.x += delta.width
-        shapes[index].end.y += delta.height
-        shapes[index].points = shapes[index].points.map {
-            CGPoint(x: $0.x + delta.width, y: $0.y + delta.height)
-        }
-        redraw()
-    }
-
-    func moveText(at index: Int, by delta: CGSize) {
-        guard index >= 0, index < shapes.count, shapes[index].tool == .text else { return }
-        shapes[index].start.x += delta.width
-        shapes[index].start.y += delta.height
-        shapes[index].end = shapes[index].start
-        redraw()
-    }
-
     // MARK: - Commit
 
     func commit(_ finish: Finish) {
-        // A text box that is still open is part of the picture too.
         for window in windows {
-            (window.contentView as? SelectionView)?.commitPendingText()
+            window.selectionView.commitPendingText()
         }
         guard let cropped = cropSelection() else { return }
         DebugLog.log("commit \(finish) rect=\(cropped.onScreen) local=\(cropped.localRect) shapes=\(shapes.count)")
+
+        if finish == .ocr {
+            let rawCrop = cropped.image
+            let screen = cropped.screen
+            dismiss()
+            Task { @MainActor in
+                do {
+                    let text = try await TextOCR.recognize(rawCrop)
+                    Clip.copy(text)
+                    HUDToast.shared.show("已识别并复制 \(text.count) 字", on: screen)
+                } catch {
+                    HUDToast.shared.show("未识别到文字", on: screen)
+                }
+            }
+            return
+        }
+
         let onScreen = cropped.onScreen
-        // Marks live in top-left points, so the offset must be the top-left
-        // rectangle, not the AppKit (bottom-left) one.
         let flattened = flatten(cropped.image,
                                 selection: cropped.localRect,
                                 scale: CGFloat(cropped.image.width) / max(1, cropped.localRect.width))
         let finished = Rounded.apply(flattened)
-        // Keep the frozen frame so this snip can be reopened later and the
-        // region or the marks redone.
+
+        // Save replay session asynchronously so dismissing the overlay is instant.
         if let screen = activeScreen, let displayID = Displays.id(of: screen),
            let shot = shots[displayID], let rect = selection(on: screen) {
-            SessionStore.save(frame: shot.image, displayID: displayID,
-                              selection: rect, shapes: shapes)
+            SessionStore.saveAsync(frame: shot.image, displayID: displayID,
+                                   selection: rect, shapes: shapes)
         }
         dismiss()
 
         switch finish {
         case .copyAndSave:
-            DebugLog.log("saved \(flattened.width)x\(flattened.height) marks=\(cropped.image.width > 0)")
-            if Prefs.autoCopy { Clip.copy(finished) }
-            if let url = Storage.save(finished) {
-                Shelf.shared.insert(url)
+            let autoCopy = Prefs.autoCopy
+            let needsPNG = autoCopy || Prefs.format == .png
+            DispatchQueue.global(qos: .userInitiated).async {
+                let pngData = needsPNG ? Clip.pngData(from: finished) : nil
+                if autoCopy, let pngData {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { Clip.copy(pngData: pngData) }
+                    }
+                }
+                let savedURL = Storage.save(finished, preEncodedPNG: pngData)
+                let thumb = savedURL.flatMap { Thumbnailer.make(from: finished, maxPixel: 560, cacheFor: $0) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        if let url = savedURL {
+                            Shelf.shared.insert(url, thumb: thumb)
+                        }
+                        Shelf.shared.flash()
+                    }
+                }
             }
-            Shelf.shared.flash()
         case .pin:
             PinController.shared.pin(finished, at: onScreen)
+        case .ocr:
+            break
         }
     }
 
@@ -831,8 +975,6 @@ final class SnipSession {
         return (cropped, screen, Displays.appKitRect(fromLocalTopLeft: rect, on: screen), rect)
     }
 
-    /// Hands the current selection to the scrolling capture.
-    /// The action bar's "L" button lands here.
     func beginScrollFromBar() {
         beginScroll()
     }
@@ -858,21 +1000,63 @@ final class SnipSession {
     }
 }
 
-/// A borderless window that can take keyboard focus.
+/// GPU-backed frozen display layer: uploaded once and never redrawn on CPU.
+private final class FrozenBackdropView: NSView {
+    init(frame: NSRect, image: CGImage) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.contentsGravity = .resize
+        layer?.magnificationFilter = .nearest
+        layer?.contents = image
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func setImage(_ image: CGImage) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.contents = image
+        CATransaction.commit()
+    }
+}
+
+/// A borderless window that hosts the GPU-backed frozen screen underneath the
+/// transparent vector selection overlay.
 final class SelectionWindow: NSWindow {
-    init(screen: NSScreen) {
-        super.init(contentRect: screen.frame,
+    private let backdrop: FrozenBackdropView
+    let selectionView: SelectionView
+
+    init(shot: Shot, sampler: PixelSampler?, session: SnipSession) {
+        let localBounds = NSRect(origin: .zero, size: shot.screen.frame.size)
+        backdrop = FrozenBackdropView(frame: localBounds, image: shot.image)
+        selectionView = SelectionView(shot: shot, sampler: sampler)
+        selectionView.session = session
+
+        super.init(contentRect: shot.screen.frame,
                    styleMask: [.borderless],
                    backing: .buffered,
                    defer: false)
-        isOpaque = false
-        backgroundColor = .clear
+        isOpaque = true
+        backgroundColor = .black
         hasShadow = false
         level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         acceptsMouseMovedEvents = true
         ignoresMouseEvents = false
         isReleasedWhenClosed = false
+
+        let host = NSView(frame: localBounds)
+        backdrop.autoresizingMask = [.width, .height]
+        selectionView.autoresizingMask = [.width, .height]
+        host.addSubview(backdrop)
+        host.addSubview(selectionView)
+        contentView = host
+    }
+
+    func replaceShot(_ newShot: Shot, sampler: PixelSampler?) {
+        backdrop.setImage(newShot.image)
+        selectionView.replaceShot(newShot, sampler: sampler)
     }
 
     override var canBecomeKey: Bool { true }

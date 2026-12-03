@@ -1,9 +1,6 @@
 import AppKit
 
 /// Renders docs/banner.png for the README.
-///
-///     swiftc Tools/Design/PegMark.swift Tools/MakeBanner/main.swift -o build/makebanner
-
 let outputDirectory = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "docs"
 try? FileManager.default.createDirectory(atPath: outputDirectory, withIntermediateDirectories: true)
 
@@ -14,7 +11,7 @@ let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
                            pixelsWide: width, pixelsHigh: height,
                            bitsPerSample: 8, samplesPerPixel: 4,
                            hasAlpha: true, isPlanar: false,
-                           colorSpaceName: .deviceRGB,
+                           colorSpaceName: .calibratedRGB,
                            bytesPerRow: 0, bitsPerPixel: 0)!
 let context = NSGraphicsContext(bitmapImageRep: rep)!
 NSGraphicsContext.saveGraphicsState()
@@ -22,28 +19,29 @@ NSGraphicsContext.current = context
 
 let canvas = NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
 NSGradient(colors: [
-    NSColor(calibratedRed: 0.11, green: 0.13, blue: 0.18, alpha: 1),
-    NSColor(calibratedRed: 0.20, green: 0.24, blue: 0.31, alpha: 1)
+    NSColor(calibratedRed: 0.08, green: 0.11, blue: 0.17, alpha: 1),
+    NSColor(calibratedRed: 0.15, green: 0.20, blue: 0.30, alpha: 1)
 ])!.draw(in: canvas, angle: 0)
 
-PegMark.draw(in: NSRect(x: 74, y: 74, width: 252, height: 252))
+PegMark.draw(in: NSRect(x: 72, y: 66, width: 268, height: 268))
 
 NSAttributedString(string: "Peg", attributes: [
     .font: NSFont.systemFont(ofSize: 116, weight: .bold),
     .foregroundColor: NSColor.white,
-    .kern: -2
-]).draw(at: NSPoint(x: 372, y: 192))
+    .kern: -2.5
+]).draw(at: NSPoint(x: 380, y: 196))
 
-NSAttributedString(string: "A free screenshot tool for macOS", attributes: [
+NSAttributedString(string: "A fast, native screenshot tool for macOS", attributes: [
     .font: NSFont.systemFont(ofSize: 30, weight: .medium),
-    .foregroundColor: NSColor.white.withAlphaComponent(0.80)
-]).draw(at: NSPoint(x: 376, y: 140))
+    .foregroundColor: NSColor.white.withAlphaComponent(0.84)
+]).draw(at: NSPoint(x: 384, y: 142))
 
-NSAttributedString(string: "snip · annotate · pin · clothesline · long shots · GIF", attributes: [
-    .font: NSFont.monospacedSystemFont(ofSize: 19, weight: .regular),
-    .foregroundColor: NSColor.white.withAlphaComponent(0.45)
-]).draw(at: NSPoint(x: 378, y: 96))
+NSAttributedString(string: "snip · annotate · OCR · pin · clothesline · scroll · GIF / MP4", attributes: [
+    .font: NSFont.monospacedSystemFont(ofSize: 18, weight: .regular),
+    .foregroundColor: NSColor.white.withAlphaComponent(0.48)
+]).draw(at: NSPoint(x: 386, y: 96))
 
+context.flushGraphics()
 NSGraphicsContext.restoreGraphicsState()
 
 guard let png = rep.representation(using: .png, properties: [:]) else { fatalError("render failed") }

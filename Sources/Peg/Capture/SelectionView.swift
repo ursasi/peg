@@ -1,54 +1,48 @@
 import AppKit
 
-/// The frozen screen plus everything that makes a snip feel direct: dimming,
-/// a live rectangle, corner handles, pixel size, and a magnifier that reads the
-/// real pixels underneath.
+/// Transparent overlay sitting above the GPU-cached frozen screen: dimming,
+/// live selection with 8 resize handles, inline annotations, action bar,
+/// and a real-pixel magnifier.
 final class SelectionView: NSView, NSTextViewDelegate {
     private(set) var shot: Shot
     private var sampler: PixelSampler?
     weak var session: SnipSession?
 
-    private lazy var frozen = makeFrozen()
-    private func makeFrozen() -> NSImage { NSImage(cgImage: shot.image,
-                                  size: NSSize(width: shot.image.width, height: shot.image.height)) }
     private var cursor: CGPoint?
-    /// Set only by the demo mode, which has no real pointer to follow.
     var demoCursor: CGPoint?
-
     private var activeCursor: CGPoint? { cursor ?? demoCursor }
 
     private let dim = NSColor.black.withAlphaComponent(0.38)
     private let accent = FrameStyle.accent
 
-    /// A click that hit the action bar must not also reach the selection logic
-    /// on its way up, or the release would reshuffle the rectangle.
     private var consumedClick = false
     private var textEditor: NSTextView?
-    /// Only for the debug channel, which cannot rely on the window being key.
     var currentTextEditor: NSTextView? { textEditor }
     private var textAnchor: CGPoint = .zero
-    /// Index of the caption being dragged, while one is being moved.
-    private var movingTextIndex: Int?
-    /// Index of a non-caption mark being dragged.
-    private var movingShapeIndex: Int?
+    private var textWrapWidth: CGFloat = 460
+    private var editingShapeID: UUID?
+
+    private var movingShapeID: UUID?
     private var movingShapeLast: CGPoint = .zero
-    /// Caption under the pointer, shown as draggable.
-    private var captionHover: Int?
-    /// Index of an existing caption being re-edited.
-    private var editingShape: Int?
+    private var captionHoverID: UUID?
+
     private var toast: String?
-    /// Which handle the current drag grabbed, if any. `nil` while nothing is
-    /// being moved or resized.
-    private enum Grab {
-        case move(CGRect)            // the selection as it was when the drag began
-        case resize(Corner, CGRect)  // the corner being dragged, and the original box
+    private var toastWork: DispatchWorkItem?
+
+    /// Lazy per-effect preview bitmaps so mosaic doesn't pay for Gaussian blur
+    /// and vice versa. Cleared automatically when switching history frames.
+    private var mosaicPreview: CGImage?
+    private var blurPreview: CGImage?
+
+    private enum Handle {
+        case topLeft, top, topRight, right, bottomRight, bottom, bottomLeft, left
     }
-    private enum Corner { case topLeft, topRight, bottomLeft, bottomRight }
+    private enum Grab {
+        case move(CGRect)
+        case resize(Handle, CGRect)
+    }
     private var grab: Grab?
     private var grabStart: CGPoint = .zero
-    private var toastWork: DispatchWorkItem?
-    private var movingTextLast: CGPoint = .zero
-    private var previewSources: (mosaic: CGImage?, blur: CGImage?)?
 
     init(shot: Shot, sampler: PixelSampler?) {
         self.shot = shot
@@ -59,18 +53,18 @@ final class SelectionView: NSView, NSTextViewDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    /// Swaps in another frozen frame — the replay history walks through older
-    /// captures on the same display.
     func replaceShot(_ newShot: Shot, sampler newSampler: PixelSampler?) {
         shot = newShot
         sampler = newSampler
-        frozen = makeFrozen()
+        mosaicPreview = nil
+        blurPreview = nil
         needsDisplay = true
     }
 
     // MARK: - View plumbing
 
     override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -102,12 +96,13 @@ final class SelectionView: NSView, NSTextViewDelegate {
         followPointer(convert(event.locationInWindow, from: nil))
     }
 
-    /// Called by the session's 0.09s poller too, so the window under the pointer
-    /// is known even if the user never moves the mouse after pressing the hotkey.
     func followPointer(_ point: CGPoint) {
+        if let prev = cursor, abs(prev.x - point.x) < 0.25, abs(prev.y - point.y) < 0.25 {
+            return
+        }
         cursor = point
         session?.updateHover(on: shot.screen, at: point)
-        updateBarHover()
+        updateHoverAndCursor()
         needsDisplay = true
     }
 
@@ -127,76 +122,89 @@ final class SelectionView: NSView, NSTextViewDelegate {
 
         if let selection = session?.selection(on: shot.screen), session?.mode == .markup {
             let items = barItems(for: selection)
-            DebugLog.log("mouseDown \(point) selection=\(selection) bar=[\(items.first?.rect.minX ?? 0),\(items.first?.rect.minY ?? 0) \(items.last?.rect.maxX ?? 0),\(items.last?.rect.maxY ?? 0)]")
             for item in items where item.rect.contains(point) {
                 DebugLog.log("bar hit: \(item.title)")
                 perform(item.action)
                 return
             }
-            // An existing box is adjusted, never replaced, by a press on a
-            // corner or inside it: a stray click used to throw the frame away
-            // and start a new one.
-            if session?.tool == nil, let corner = corner(at: point, in: selection) {
-                grab = .resize(corner, selection)
+
+            let captionsAreTargets = session?.tool == nil || session?.tool == .text
+
+            // Double click re-opens a caption for editing.
+            if captionsAreTargets, event.clickCount >= 2,
+               let targetID = session?.textShapeID(at: point, imageSize: bounds.size) {
+                commitPendingText()
+                consumedClick = true
+                session?.select(targetID)
+                editExistingText(id: targetID)
+                return
+            }
+            // Single click picks up a caption for dragging.
+            if captionsAreTargets,
+               let targetID = session?.textShapeID(at: point, imageSize: bounds.size) {
+                commitPendingText()
+                consumedClick = true
+                session?.select(targetID)
+                session?.beginMoveShape()
+                movingShapeID = targetID
+                movingShapeLast = point
+                captionHoverID = nil
+                NSCursor.closedHand.set()
+                needsDisplay = true
+                return
+            }
+
+            // Resize handles (4 corners + 4 edges) when no tool is active.
+            if session?.tool == nil, let handle = handle(at: point, in: selection) {
+                commitPendingText()
+                grab = .resize(handle, selection)
                 grabStart = point
                 consumedClick = true
                 return
             }
-            if selection.contains(point), session?.tool == nil,
-               session?.textShapeIndex(at: point) == nil,
-               session?.shapeIndex(at: point) == nil {
+
+            // Select and drag any other existing mark when no tool is active.
+            if session?.tool == nil,
+               let targetID = session?.shapeID(at: point, imageSize: bounds.size) {
+                commitPendingText()
+                session?.select(targetID)
+                session?.beginMoveShape()
+                consumedClick = true
+                movingShapeID = targetID
+                movingShapeLast = point
+                NSCursor.closedHand.set()
+                needsDisplay = true
+                return
+            }
+
+            // Inside the selection with no tool active: double-click commits
+            // straight to clipboard; drag moves the selection box.
+            if session?.tool == nil, selection.contains(point) {
+                commitPendingText()
+                session?.select(nil)
+                if event.clickCount >= 2 {
+                    consumedClick = true
+                    session?.commit(.copyAndSave)
+                    return
+                }
                 grab = .move(selection)
                 grabStart = point
                 consumedClick = true
+                NSCursor.closedHand.set()
                 return
             }
-            // Double click re-opens a caption for editing; a single click picks
-            // it up (and selects it, so the size controls follow).
-            // The text tool still wants to move captions: pressing an existing
-            // one picks it up, pressing empty space starts a new one. That is
-            // what other capture tools do, and it keeps a caption draggable
-            // without pressing Esc first.
-            let captionsAreTargets = session?.tool == nil || session?.tool == .text
 
-            if captionsAreTargets, event.clickCount >= 2,
-               let index = session?.textShapeIndex(at: point) {
-                commitPendingText()
-                consumedClick = true
-                session?.select(index)
-                editExistingText(at: index)
-                return
-            }
-            if captionsAreTargets, let index = session?.textShapeIndex(at: point) {
-                commitPendingText()
-                consumedClick = true
-                session?.select(index)
-                movingTextIndex = index
-                movingTextLast = point
-                captionHover = nil
-                needsDisplay = true
-                return
-            }
-            // Any other mark can be selected too, and dragging its body moves
-            // it — but only while no tool is up, or a tool could never be used
-            // on top of an existing mark (a caption inside a rect, say).
-            if session?.tool == nil, let index = session?.shapeIndex(at: point) {
-                commitPendingText()
-                session?.select(index)
-                consumedClick = true
-                movingShapeIndex = index
-                movingShapeLast = point
-                needsDisplay = true
-                return
-            }
-            // A tool owns the click wherever it lands. Requiring it inside the
-            // selection meant a click just outside started a whole new selection
-            // instead of placing a caption. Esc leaves the tool when the
-            // selection itself needs changing.
+            // Active annotation tool owns the click.
             if let tool = session?.tool {
                 if tool == .text {
                     consumedClick = true
                     beginText(at: clamped(point, into: selection))
+                } else if tool == .number {
+                    commitPendingText()
+                    consumedClick = true
+                    session?.addNumber(at: point)
                 } else {
+                    commitPendingText()
                     session?.beginShape(at: point)
                 }
                 return
@@ -204,14 +212,13 @@ final class SelectionView: NSView, NSTextViewDelegate {
         }
 
         if let rect = session?.selection(on: shot.screen), rect.contains(point) {
-            // Clicking inside an existing selection keeps it; a double click
-            // takes the snip straight to the clipboard.
-            if event.clickCount == 2 {
+            if event.clickCount >= 2 {
                 session?.commit(.copyAndSave)
             }
             return
         }
 
+        commitPendingText()
         session?.select(nil)
         session?.mouseDown(on: shot.screen, at: point)
         needsDisplay = true
@@ -220,56 +227,64 @@ final class SelectionView: NSView, NSTextViewDelegate {
     override func mouseDragged(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         cursor = point
+
         if let grab {
             let dx = point.x - grabStart.x
             let dy = point.y - grabStart.y
+            let limit = bounds
             switch grab {
             case .move(let start):
                 let moved = start.offsetBy(dx: dx, dy: dy)
-                let limit = bounds
-                let x = min(max(moved.minX, limit.minX), limit.maxX - moved.width)
-                let y = min(max(moved.minY, limit.minY), limit.maxY - moved.height)
+                let x = min(max(moved.minX, limit.minX), max(limit.minX, limit.maxX - moved.width))
+                let y = min(max(moved.minY, limit.minY), max(limit.minY, limit.maxY - moved.height))
                 session?.setSelection(CGRect(x: x, y: y, width: moved.width, height: moved.height))
-            case .resize(let corner, let start):
+            case .resize(let handle, let start):
                 var minX = start.minX, maxX = start.maxX
                 var minY = start.minY, maxY = start.maxY
-                switch corner {
-                case .topLeft:     minX = point.x; minY = point.y
-                case .topRight:    maxX = point.x; minY = point.y
-                case .bottomLeft:  minX = point.x; maxY = point.y
-                case .bottomRight: maxX = point.x; maxY = point.y
+                let cx = min(max(point.x, limit.minX), limit.maxX)
+                let cy = min(max(point.y, limit.minY), limit.maxY)
+                switch handle {
+                case .topLeft:     minX = cx; minY = cy
+                case .top:         minY = cy
+                case .topRight:    maxX = cx; minY = cy
+                case .right:       maxX = cx
+                case .bottomRight: maxX = cx; maxY = cy
+                case .bottom:      maxY = cy
+                case .bottomLeft:  minX = cx; maxY = cy
+                case .left:        minX = cx
                 }
-                let minSize: CGFloat = 24
+                let minSize: CGFloat = 16
                 if maxX - minX < minSize {
-                    if corner == .topLeft || corner == .bottomLeft { minX = maxX - minSize } else { maxX = minX + minSize }
+                    if handle == .topLeft || handle == .left || handle == .bottomLeft {
+                        minX = maxX - minSize
+                    } else {
+                        maxX = minX + minSize
+                    }
                 }
                 if maxY - minY < minSize {
-                    if corner == .topLeft || corner == .topRight { minY = maxY - minSize } else { maxY = minY + minSize }
+                    if handle == .topLeft || handle == .top || handle == .topRight {
+                        minY = maxY - minSize
+                    } else {
+                        maxY = minY + minSize
+                    }
                 }
                 session?.setSelection(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
             }
             needsDisplay = true
             return
         }
-        if let index = movingShapeIndex {
-            session?.moveShape(at: index,
-                               by: CGSize(width: point.x - movingShapeLast.x,
-                                          height: point.y - movingShapeLast.y))
+
+        if let id = movingShapeID {
+            session?.moveShape(id: id, by: CGSize(width: point.x - movingShapeLast.x,
+                                                  height: point.y - movingShapeLast.y))
             movingShapeLast = point
             needsDisplay = true
             return
         }
-        if let index = movingTextIndex {
-            session?.moveText(at: index,
-                              by: CGSize(width: point.x - movingTextLast.x,
-                                         height: point.y - movingTextLast.y))
-            movingTextLast = point
-            needsDisplay = true
-            return
-        }
+
         if consumedClick { return }
         if session?.isDrafting == true {
-            session?.updateShape(to: point)
+            session?.updateShape(to: point, constrained: event.modifierFlags.contains(.shift))
             needsDisplay = true
             return
         }
@@ -283,13 +298,14 @@ final class SelectionView: NSView, NSTextViewDelegate {
         if grab != nil {
             grab = nil
             consumedClick = false
+            updateHoverAndCursor()
             needsDisplay = true
             return
         }
-        if movingTextIndex != nil || movingShapeIndex != nil {
-            movingTextIndex = nil
-            movingShapeIndex = nil
+        if movingShapeID != nil {
+            movingShapeID = nil
             consumedClick = false
+            updateHoverAndCursor()
             needsDisplay = true
             return
         }
@@ -310,15 +326,11 @@ final class SelectionView: NSView, NSTextViewDelegate {
         session?.cancel()
     }
 
-    /// A caption clicked outside the selection is pulled inside it: text drawn
-    /// past the crop would never reach the saved image.
     private func clamped(_ point: CGPoint, into rect: CGRect) -> CGPoint {
         CGPoint(x: min(max(point.x, rect.minX + 4), max(rect.minX + 4, rect.maxX - 40)),
                 y: min(max(point.y, rect.minY + 4), max(rect.minY + 4, rect.maxY - 30)))
     }
 
-    /// The wheel sizes the active tool: no round trip to the bar for every
-    /// step of the stroke.
     override func scrollWheel(with event: NSEvent) {
         guard session?.mode == .markup else {
             super.scrollWheel(with: event)
@@ -327,7 +339,6 @@ final class SelectionView: NSView, NSTextViewDelegate {
         let delta = event.scrollingDeltaY
         guard delta != 0 else { return }
         if let editor = textEditor {
-            // The box being typed is the current one, whatever else is drawn.
             session?.adjustSize(delta > 0 ? 1 : -1)
             if let size = session?.textSize {
                 applyFont(size: size, to: editor)
@@ -336,7 +347,7 @@ final class SelectionView: NSView, NSTextViewDelegate {
             needsDisplay = true
             return
         }
-        guard session?.tool != nil || session?.selectedShape != nil else {
+        guard session?.tool != nil || session?.selectedShapeID != nil else {
             super.scrollWheel(with: event)
             return
         }
@@ -345,11 +356,14 @@ final class SelectionView: NSView, NSTextViewDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
-        if textEditor == nil, event.keyCode == 8 {    // c copies the colour under the pointer
-            copyColourUnderPointer(shift: event.modifierFlags.contains(.shift))
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        // Bare `c` / `⇧c` copies colour under cursor; `⌘C` passes through to
+        // SnipSession to copy the screenshot!
+        if textEditor == nil, event.keyCode == 8, mods.subtracting(.shift).isEmpty {
+            copyColourUnderPointer(shift: mods.contains(.shift))
             return
         }
-        if textEditor == nil, event.keyCode == 51 {   // ⌫ deletes the selected mark
+        if textEditor == nil, (event.keyCode == 51 || event.keyCode == 117) {
             session?.deleteSelected()
             needsDisplay = true
             return
@@ -358,59 +372,45 @@ final class SelectionView: NSView, NSTextViewDelegate {
         super.keyDown(with: event)
     }
 
-    func controlTextDidEndEditing(_ notification: Notification) {
-        endText(commit: true)
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        if selector == #selector(NSResponder.cancelOperation(_:)) {
-            endText(commit: false)
-            return true
-        }
-        return false
-    }
-
     // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current else { return }
-        ctx.imageInterpolation = .high
-        frozen.draw(in: bounds)
+        // The frozen screen lives in the GPU-backed FrozenBackdropView below;
+        // we only paint a single even-odd dim overlay plus lightweight vectors.
+        let selection = session?.selection(on: shot.screen)
+        let hover: CGRect? = selection == nil
+            ? session?.windowHover.flatMap { ($0.width > 8 && $0.height > 8) ? $0 : nil }
+            : nil
 
+        let dimPath = NSBezierPath(rect: bounds)
+        if let hole = selection ?? hover {
+            dimPath.append(NSBezierPath(rect: hole))
+            dimPath.windingRule = .evenOdd
+        }
         dim.setFill()
-        bounds.fill()
+        dimPath.fill()
 
-        if let selection = session?.selection(on: shot.screen) {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: selection).addClip()
-            frozen.draw(in: bounds)
-            NSGraphicsContext.restoreGraphicsState()
-
-            drawMarks(in: selection)
-            if let index = session?.selectedShape, editingShape == nil,
-               let rect = session?.bounds(of: index) {
+        if let selection {
+            drawMarks()
+            if let id = session?.selectedShapeID, editingShapeID == nil,
+               let rect = session?.bounds(of: id, imageSize: bounds.size) {
                 drawObjectBox(rect.insetBy(dx: -6, dy: -5))
             }
-            if let index = captionHover, let rect = session?.textRect(at: index) {
+            if let id = captionHoverID, id != session?.selectedShapeID,
+               let rect = session?.textRect(for: id, imageSize: bounds.size) {
                 let outline = NSBezierPath(rect: rect.insetBy(dx: -5, dy: -4))
                 outline.lineWidth = 1
                 outline.setLineDash([4, 3], count: 2, phase: 0)
                 accent.withAlphaComponent(0.9).setStroke()
                 outline.stroke()
             }
-            drawBorder(selection)
+            FrameStyle.draw(in: selection)
             drawHandles(in: selection)
             drawSizeLabel(for: selection)
             if session?.mode == .markup {
                 drawActionBar(for: selection)
             }
-        } else if let hover = session?.windowHover, hover.width > 8, hover.height > 8 {
-            // Un-dim the window under the pointer and ring it: one click grabs it.
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: hover).addClip()
-            frozen.draw(in: bounds)
-            NSGraphicsContext.restoreGraphicsState()
-
+        } else if let hover {
             let path = NSBezierPath(roundedRect: hover.insetBy(dx: -1, dy: -1), xRadius: 3, yRadius: 3)
             path.lineWidth = 2.5
             accent.withAlphaComponent(0.95).setStroke()
@@ -425,17 +425,11 @@ final class SelectionView: NSView, NSTextViewDelegate {
             drawToast(toast)
         }
 
-        // The magnifier and its colour readout are for framing a precise
-        // region; while a tool is up they sit on top of the thing being drawn,
-        // so they step aside.
         if activeCursor != nil, session?.tool == nil, textEditor == nil,
+           grab == nil, movingShapeID == nil,
            session?.allowsMagnifier(on: shot.screen) != false {
             drawMagnifier()
         }
-    }
-
-    private func drawBorder(_ rect: CGRect) {
-        FrameStyle.draw(in: rect)
     }
 
     private func drawSizeLabel(for rect: CGRect) {
@@ -450,11 +444,12 @@ final class SelectionView: NSView, NSTextViewDelegate {
         let padding = NSSize(width: 8, height: 4)
         var origin = CGPoint(x: rect.minX, y: rect.minY - size.height - padding.height * 2 - 6)
         if origin.y < 4 { origin.y = rect.minY + 6 }
+        origin.x = max(4, min(origin.x, bounds.maxX - size.width - padding.width * 2 - 4))
 
         let box = CGRect(x: origin.x, y: origin.y,
                          width: size.width + padding.width * 2,
                          height: size.height + padding.height * 2)
-        NSColor.black.withAlphaComponent(0.72).setFill()
+        NSColor.black.withAlphaComponent(0.75).setFill()
         NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).fill()
         (text as NSString).draw(at: CGPoint(x: box.minX + padding.width, y: box.minY + padding.height),
                                 withAttributes: attributes)
@@ -474,19 +469,16 @@ final class SelectionView: NSView, NSTextViewDelegate {
 
     // MARK: - Action bar
 
-    /// One row of buttons under the selection, the way Snipaste puts its tools
-    /// within reach instead of hiding them behind a keystroke.
     enum BarAction: Equatable {
         case tool(AnnotationTool)
         case undo
+        case redo
+        case ocr
         case copy
         case pin
         case scroll
-        /// Opens the colour palette.
         case colour
-        /// Step the active tool's size: stroke width, or type size for text.
         case sizeStep(CGFloat)
-        /// The size readout: a button-sized label, not something to click.
         case noop
     }
 
@@ -495,80 +487,67 @@ final class SelectionView: NSView, NSTextViewDelegate {
         let symbol: String
         let title: String
         let action: BarAction
-        /// Set on the size readout, which draws this instead of an icon.
         var value: String?
+        var disabled: Bool = false
     }
 
     private var barHover: Int = -1
     private static var symbolCache: [String: NSImage] = [:]
 
-    /// Colours offered in the bar's palette. Snipaste's list, roughly.
     static let palette: [(String, NSColor)] = [
         ("红", .systemRed), ("橙", .systemOrange), ("黄", .systemYellow),
         ("绿", .systemGreen), ("蓝", .systemBlue), ("紫", .systemPurple),
         ("白", .white), ("黑", .black)
     ]
 
-    private static let barSpec: [(symbol: String, title: String, action: BarAction)] = [
-        ("rectangle", "矩形", .tool(.rect)),
-        ("circle", "椭圆", .tool(.ellipse)),
-        ("arrow.up.right", "箭头", .tool(.arrow)),
-        ("pencil", "画笔", .tool(.pen)),
-        ("highlighter", "荧光笔", .tool(.marker)),
-        ("textformat", "文字", .tool(.text)),
-        ("square.grid.3x3", "马赛克", .tool(.mosaic)),
-        ("camera.filters", "模糊", .tool(.blur)),
-        ("circle.fill", "颜色", .colour),
-        ("arrow.uturn.backward", "撤销 ⌘Z", .undo),
-        ("checkmark", "完成 ⏎", .copy),
-        ("pin", "贴到屏幕 P", .pin),
-        ("arrow.up.and.down", "长截图 L", .scroll)
-    ]
-
-    /// Tools, a size control for whichever of them is active, then the commit
-    /// actions. The size has to be visible: `[` and `]` on their own left the
-    /// stroke width a guess.
-    private func specs() -> [(symbol: String, title: String, action: BarAction, width: CGFloat, value: String?)] {
-        var all: [(String, String, BarAction, CGFloat, String?)] = Self.barSpec.map { spec in
-            if case .colour = spec.action {
-                return ("circle.fill", "颜色", spec.action, 34, nil)
-            }
-            // The commit button says 完成 in words: a bare tick left people
-            // hunting for a ⏎ they had never been told about.
-            if case .copy = spec.action {
-                return (spec.symbol, "完成 ⏎ 或点这里", spec.action, 62, "完成")
-            }
-            return (spec.symbol, spec.title, spec.action, 34, nil)
-        }
-        let size: [(String, String, BarAction, CGFloat, String?)] = [
-            ("minus", "变细 / 变小 [", .sizeStep(-1), 30, nil),
-            ("", "当前大小", .noop, 58, sizeLabel),
-            ("plus", "变粗 / 变大 ]", .sizeStep(1), 30, nil)
-        ]
-        all.insert(contentsOf: size, at: AnnotationTool.allCases.count)
-        return all
+    private struct BarSpec {
+        let symbol: String
+        let title: String
+        let action: BarAction
+        let width: CGFloat
+        var value: String? = nil
+        var disabled: Bool = false
+        var leadingSeparator: Bool = false
     }
 
-    private var sizeLabel: String {
-        if session?.tool == .text { return "字号 \(Int(session?.textSize ?? 26))" }
-        return "粗细 \(Int(session?.lineWidth ?? 4))"
+    private func specs() -> [BarSpec] {
+        var list: [BarSpec] = AnnotationTool.toolbarOrder.map { tool in
+            BarSpec(symbol: tool.symbol, title: tool.title, action: .tool(tool), width: 32)
+        }
+        list.append(BarSpec(symbol: "minus", title: "变细 / 变小 [", action: .sizeStep(-1), width: 26, leadingSeparator: true))
+        list.append(BarSpec(symbol: "", title: "当前大小", action: .noop, width: 54, value: session?.activeSizeLabel ?? "粗细 4"))
+        list.append(BarSpec(symbol: "plus", title: "变粗 / 变大 ]", action: .sizeStep(1), width: 26))
+        list.append(BarSpec(symbol: "circle.fill", title: "颜色", action: .colour, width: 30))
+
+        list.append(BarSpec(symbol: "arrow.uturn.backward", title: "撤销 ⌘Z", action: .undo, width: 30,
+                            disabled: session?.canUndo != true, leadingSeparator: true))
+        list.append(BarSpec(symbol: "arrow.uturn.forward", title: "重做 ⇧⌘Z", action: .redo, width: 30,
+                            disabled: session?.canRedo != true))
+
+        list.append(BarSpec(symbol: "text.viewfinder", title: "识别文字 E", action: .ocr, width: 32, leadingSeparator: true))
+        list.append(BarSpec(symbol: "pin", title: "贴到屏幕 P", action: .pin, width: 32))
+        list.append(BarSpec(symbol: "arrow.up.and.down", title: "长截图 L", action: .scroll, width: 32))
+        list.append(BarSpec(symbol: "checkmark", title: "完成 ⏎ 或 ⌘C", action: .copy, width: 58, value: "完成"))
+        return list
     }
 
     func barItems(for selection: CGRect) -> [BarItem] {
-        let button = NSSize(width: 34, height: 30)
-        let gap: CGFloat = 3
-        let sidePadding: CGFloat = 6
-        let separator: CGFloat = 9
-        let tools = AnnotationTool.allCases.count
-        let specs = self.specs()
-        let total = specs.reduce(0) { $0 + $1.width }
-            + CGFloat(specs.count - 1) * gap
-            + separator + sidePadding * 2
-        let height = button.height + 10
+        barLayout(for: selection).items
+    }
 
-        // Keep the bar on screen. A selection that fills the display (a whole
-        // window, say) leaves no room below *or* above, so fall back to sitting
-        // inside the bottom edge of the selection instead of sliding off.
+    private func barLayout(for selection: CGRect) -> (background: CGRect, items: [BarItem], separators: [CGFloat]) {
+        let buttonHeight: CGFloat = 30
+        let gap: CGFloat = 2
+        let sidePadding: CGFloat = 6
+        let sepSpace: CGFloat = 10
+        let all = specs()
+        let sepCount = all.filter(\.leadingSeparator).count
+        let total = all.reduce(0) { $0 + $1.width }
+            + CGFloat(max(0, all.count - 1)) * gap
+            + CGFloat(sepCount) * sepSpace
+            + sidePadding * 2
+        let height = buttonHeight + 10
+
         var origin = CGPoint(x: selection.midX - total / 2, y: selection.maxY + 10)
         if origin.y + height > bounds.maxY - 4 {
             origin.y = selection.minY - height - 10
@@ -580,72 +559,63 @@ final class SelectionView: NSView, NSTextViewDelegate {
         origin.x = max(4, min(origin.x, bounds.maxX - total - 4))
 
         var items: [BarItem] = []
+        var separators: [CGFloat] = []
+        items.reserveCapacity(all.count)
         var x = origin.x + sidePadding
-        for (index, spec) in specs.enumerated() {
-            if index == tools { x += separator }
-            items.append(BarItem(rect: CGRect(x: x, y: origin.y + 5, width: spec.width, height: button.height),
+        for spec in all {
+            if spec.leadingSeparator {
+                separators.append(x + sepSpace / 2 - gap / 2)
+                x += sepSpace
+            }
+            items.append(BarItem(rect: CGRect(x: x, y: origin.y + 5, width: spec.width, height: buttonHeight),
                                  symbol: spec.symbol,
                                  title: spec.title,
                                  action: spec.action,
-                                 value: spec.value))
+                                 value: spec.value,
+                                 disabled: spec.disabled))
             x += spec.width + gap
         }
-        return items
+        let background = CGRect(x: origin.x, y: origin.y, width: total, height: height)
+        return (background, items, separators)
     }
 
-    private func barBackground(for selection: CGRect) -> CGRect {
-        let items = barItems(for: selection)
-        guard let first = items.first, let last = items.last else { return .zero }
-        return CGRect(x: first.rect.minX - 6, y: first.rect.minY - 5,
-                      width: last.rect.maxX - first.rect.minX + 12,
-                      height: first.rect.height + 10)
-    }
-
-    private func drawMarks(in selection: CGRect) {
+    private func drawMarks() {
         guard let session, !session.visibleShapes.isEmpty else { return }
         let needsMosaic = session.visibleShapes.contains { $0.tool == .mosaic }
         let needsBlur = session.visibleShapes.contains { $0.tool == .blur }
-        var mosaic: CGImage?
-        var blurred: CGImage?
-        if needsMosaic || needsBlur {
-            if previewSources == nil {
-                previewSources = AnnotationRenderer.previewSources(for: shot.image)
-            }
-            mosaic = needsMosaic ? previewSources?.mosaic : nil
-            blurred = needsBlur ? previewSources?.blur : nil
+        if needsMosaic, mosaicPreview == nil {
+            mosaicPreview = AnnotationRenderer.makeMosaic(shot.image)
+        }
+        if needsBlur, blurPreview == nil {
+            blurPreview = AnnotationRenderer.makeBlur(shot.image)
         }
 
-        // Marks are not clipped to the frame: shrinking the frame used to make
-        // every mark outside it vanish, which felt like losing work. They stay
-        // on the dimmed plate; the crop decides what ends up in the picture.
         let space = DrawSpace(scale: 1, flipped: true, height: bounds.height)
         for shape in session.visibleShapes {
-            AnnotationRenderer.draw(shape, space: space, mosaic: mosaic, blurred: blurred,
-                                    imageSize: bounds.size)
+            AnnotationRenderer.draw(shape, space: space,
+                                    mosaic: needsMosaic ? mosaicPreview : nil,
+                                    blurred: needsBlur ? blurPreview : nil,
+                                    imageSize: bounds.size,
+                                    isPreview: true)
         }
     }
 
     // MARK: - Inline text
 
-    /// A caption is edited in a real text view rather than a text field: a
-    /// field is one line tall, so a line break or a wrapped line pushed its
-    /// first line out of sight.
-    /// Reopens a caption for editing, prefilled with what it says.
-    private func editExistingText(at index: Int) {
-        guard let shape = session?.shapes[index] else { return }
-        // The wheel inside the box should act on this caption's size.
+    private func editExistingText(id: UUID) {
+        guard let shape = session?.shape(withID: id) else { return }
         session?.textSize = shape.fontSize
-        editingShape = index
-        session?.suppressedShape = index
-        beginText(at: shape.start, text: shape.text)
+        editingShapeID = id
+        session?.suppressedShapeID = id
+        beginText(at: shape.start, text: shape.text, existingWidth: shape.textWidth > 0 ? shape.textWidth : nil)
     }
 
-    private func beginText(at point: CGPoint, text: String = "") {
+    private func beginText(at point: CGPoint, text: String = "", existingWidth: CGFloat? = nil) {
         endText(commit: true)
-        // The size control applies to the caption being typed too, otherwise the
-        // box shows one size and the mark lands at another.
         let size = session?.textSize ?? 26
-        let width = min(max(120, bounds.width - point.x - 8), 460)
+        let width = existingWidth ?? min(max(120, bounds.width - point.x - 8), 460)
+        textWrapWidth = width
+
         let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
         container.widthTracksTextView = true
         let layout = NSLayoutManager()
@@ -653,9 +623,6 @@ final class SelectionView: NSView, NSTextViewDelegate {
         let storage = NSTextStorage()
         storage.addLayoutManager(layout)
 
-        // Integral geometry: a fractional origin or height makes AppKit render
-        // text between pixels, which reads as blur — especially once the size
-        // has been changed a few times.
         let origin = CGPoint(x: point.x.rounded(), y: point.y.rounded())
         let view = NSTextView(frame: NSRect(x: origin.x, y: origin.y,
                                             width: width.rounded(.down),
@@ -664,6 +631,7 @@ final class SelectionView: NSView, NSTextViewDelegate {
         view.isRichText = false
         view.drawsBackground = false
         view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
         view.font = .systemFont(ofSize: size, weight: .semibold)
         view.textColor = session?.color ?? .systemRed
         view.insertionPointColor = session?.color ?? .systemRed
@@ -672,21 +640,13 @@ final class SelectionView: NSView, NSTextViewDelegate {
         view.delegate = self
         view.string = text
         addSubview(view)
-        textAnchor = point
+        textAnchor = origin
         textEditor = view
         session?.isEditingCaption = true
-        // A brand-new caption has no mark yet, so nothing else may stay selected
-        // or the wheel would resize that instead of the box being typed.
-        if editingShape == nil { session?.select(nil) }
+        if editingShapeID == nil { session?.select(nil) }
 
-        // The overlay window is only orderFrontRegardless'd, so the very first
-        // click can land on a window that is not key yet: entering the view
-        // then silently fails and the user has to click again.
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        // Same trap as the old text field: a window that is on screen but not
-        // key refuses the responder, and the first keystrokes go to the overlay
-        // instead of the caption.
         if window?.makeFirstResponder(view) != true {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
@@ -699,40 +659,37 @@ final class SelectionView: NSView, NSTextViewDelegate {
         growText()
     }
 
-    /// Called by the session right before it crops: a half-typed caption must
-    /// not be lost when the user hits ⏎ or clicks 完成.
     func commitPendingText() {
         endText(commit: true)
     }
 
     @objc private func commitText() {
         endText(commit: true)
-        // ⏎ in the caption finishes the snip, the same as ⏎ on the overlay
-        // itself.
         session?.commit(.copyAndSave)
     }
 
     private func endText(commit: Bool) {
         guard let view = textEditor else { return }
         let value = view.string
+        let width = textWrapWidth
+        let fontSize = session?.textSize ?? 26
         textEditor = nil
         session?.isEditingCaption = false
         view.removeFromSuperview()
-        session?.suppressedShape = nil
-        if let index = editingShape {
-            // Re-editing: change that caption, or drop it if it was emptied.
-            if commit { session?.updateText(at: index, with: value) }
-            editingShape = nil
+        session?.suppressedShapeID = nil
+
+        if let id = editingShapeID {
+            editingShapeID = nil
+            if commit {
+                session?.updateText(id: id, with: value, fontSize: fontSize, textWidth: width)
+            }
         } else if commit {
-            session?.addText(value, at: textAnchor)
+            session?.addText(value, at: textAnchor, textWidth: width)
         }
         window?.makeFirstResponder(self)
         needsDisplay = true
     }
 
-    /// `c` copies the colour under the pointer as `#RRGGBB`; `⇧c` copies the
-    /// same colour as `rgb(r, g, b)`. The magnifier already shows the value, so
-    /// this saves reading it off the screen.
     private func copyColourUnderPointer(shift: Bool) {
         guard let point = activeCursor, let sampler else { return }
         let px = Int(point.x * shot.scale)
@@ -741,14 +698,11 @@ final class SelectionView: NSView, NSTextViewDelegate {
         let text = shift
             ? "rgb(\(r), \(g), \(b))"
             : String(format: "#%02X%02X%02X", r, g, b)
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        Clip.copy(text)
         showToast("已复制 \(text)")
         DebugLog.log("copy colour \(text)")
     }
 
-    /// A short-lived pill, so a copy is visible without opening anything.
     private func showToast(_ text: String) {
         toast = text
         toastWork?.cancel()
@@ -763,9 +717,6 @@ final class SelectionView: NSView, NSTextViewDelegate {
         needsDisplay = true
     }
 
-    /// Sets the caption's type size on the whole text, not just on the control:
-    /// leaving the run with its old font made AppKit scale the glyphs up, which
-    /// looked blurred.
     private func applyFont(size: CGFloat, to editor: NSTextView) {
         let font = NSFont.systemFont(ofSize: size, weight: .semibold)
         editor.font = font
@@ -777,7 +728,6 @@ final class SelectionView: NSView, NSTextViewDelegate {
         ]
     }
 
-    /// Keeps the editor tall enough for everything typed into it.
     private func growText() {
         guard let view = textEditor, let layout = view.layoutManager,
               let container = view.textContainer else { return }
@@ -799,8 +749,6 @@ final class SelectionView: NSView, NSTextViewDelegate {
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
-            // ⇧⏎ / ⌥⏎ is a line break; a bare ⏎ finishes the snip. AppKit sends
-            // both as `insertNewline` from a text view, so the modifiers decide.
             let flags = NSApp.currentEvent?.modifierFlags ?? []
             if flags.contains(.shift) || flags.contains(.option) {
                 textView.insertNewlineIgnoringFieldEditor(nil)
@@ -821,22 +769,34 @@ final class SelectionView: NSView, NSTextViewDelegate {
         }
     }
 
-    /// Corners are 12 pt targets even though they are drawn smaller.
-    private func corner(at point: CGPoint, in rect: CGRect) -> Corner? {
-        let handles: [(Corner, CGPoint)] = [
+    // MARK: - 8 Resize Handles & Cursors
+
+    private func handle(at point: CGPoint, in rect: CGRect) -> Handle? {
+        let corners: [(Handle, CGPoint)] = [
             (.topLeft, CGPoint(x: rect.minX, y: rect.minY)),
             (.topRight, CGPoint(x: rect.maxX, y: rect.minY)),
             (.bottomLeft, CGPoint(x: rect.minX, y: rect.maxY)),
             (.bottomRight, CGPoint(x: rect.maxX, y: rect.maxY))
         ]
-        for (corner, centre) in handles {
-            if abs(point.x - centre.x) <= 12, abs(point.y - centre.y) <= 12 { return corner }
+        for (h, c) in corners where abs(point.x - c.x) <= 10 && abs(point.y - c.y) <= 10 {
+            return h
         }
+        let edgePad: CGFloat = 7
+        if abs(point.y - rect.minY) <= edgePad, point.x > rect.minX + 10, point.x < rect.maxX - 10 { return .top }
+        if abs(point.y - rect.maxY) <= edgePad, point.x > rect.minX + 10, point.x < rect.maxX - 10 { return .bottom }
+        if abs(point.x - rect.minX) <= edgePad, point.y > rect.minY + 10, point.y < rect.maxY - 10 { return .left }
+        if abs(point.x - rect.maxX) <= edgePad, point.y > rect.minY + 10, point.y < rect.maxY - 10 { return .right }
         return nil
     }
 
-    /// The selected mark gets the same treatment as the frame: an outline and
-    /// four corner dots, so it reads as an object you can act on.
+    private func cursor(for handle: Handle) -> NSCursor {
+        switch handle {
+        case .left, .right: return .resizeLeftRight
+        case .top, .bottom: return .resizeUpDown
+        case .topLeft, .bottomRight, .topRight, .bottomLeft: return .crosshair
+        }
+    }
+
     private func drawObjectBox(_ rect: CGRect) {
         let outline = NSBezierPath(rect: rect)
         outline.lineWidth = 1.2
@@ -856,10 +816,22 @@ final class SelectionView: NSView, NSTextViewDelegate {
     }
 
     private func drawHandles(in rect: CGRect) {
-        for corner in [Corner.topLeft, .topRight, .bottomLeft, .bottomRight] {
-            let centre = CGPoint(x: corner == .topLeft || corner == .bottomLeft ? rect.minX : rect.maxX,
-                                 y: corner == .topLeft || corner == .topRight ? rect.minY : rect.maxY)
-            let box = CGRect(x: centre.x - 4, y: centre.y - 4, width: 8, height: 8)
+        var centres: [CGPoint] = [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.minX, y: rect.maxY),
+            CGPoint(x: rect.maxX, y: rect.maxY)
+        ]
+        if rect.width >= 48 {
+            centres.append(CGPoint(x: rect.midX, y: rect.minY))
+            centres.append(CGPoint(x: rect.midX, y: rect.maxY))
+        }
+        if rect.height >= 48 {
+            centres.append(CGPoint(x: rect.minX, y: rect.midY))
+            centres.append(CGPoint(x: rect.maxX, y: rect.midY))
+        }
+        for centre in centres {
+            let box = CGRect(x: centre.x - 3.5, y: centre.y - 3.5, width: 7, height: 7)
             NSColor.white.setFill()
             NSBezierPath(roundedRect: box, xRadius: 2, yRadius: 2).fill()
             accent.setStroke()
@@ -871,10 +843,16 @@ final class SelectionView: NSView, NSTextViewDelegate {
 
     private func drawActionBar(for selection: CGRect) {
         guard selection.width > 24, selection.height > 24 else { return }
-        let background = barBackground(for: selection)
-        let items = barItems(for: selection)
-        NSColor(calibratedWhite: 0.10, alpha: 0.88).setFill()
-        NSBezierPath(roundedRect: background, xRadius: 8, yRadius: 8).fill()
+        let layout = barLayout(for: selection)
+        let background = layout.background
+        let items = layout.items
+
+        NSColor(calibratedWhite: 0.10, alpha: 0.90).setFill()
+        NSBezierPath(roundedRect: background, xRadius: 9, yRadius: 9).fill()
+        NSColor.white.withAlphaComponent(0.12).setStroke()
+        let border = NSBezierPath(roundedRect: background.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
+        border.lineWidth = 1
+        border.stroke()
 
         for (index, item) in items.enumerated() {
             let isActive: Bool = {
@@ -882,14 +860,19 @@ final class SelectionView: NSView, NSTextViewDelegate {
                 return false
             }()
             if isActive {
-                accent.withAlphaComponent(0.85).setFill()
+                accent.withAlphaComponent(0.88).setFill()
                 NSBezierPath(roundedRect: item.rect, xRadius: 6, yRadius: 6).fill()
-            } else if index == barHover, item.action != .noop {
+            } else if case .copy = item.action {
+                accent.withAlphaComponent(index == barHover ? 1.0 : 0.85).setFill()
+                NSBezierPath(roundedRect: item.rect, xRadius: 6, yRadius: 6).fill()
+            } else if index == barHover, item.action != .noop, !item.disabled {
                 NSColor.white.withAlphaComponent(0.16).setFill()
                 NSBezierPath(roundedRect: item.rect, xRadius: 6, yRadius: 6).fill()
             }
+
             if case .colour = item.action {
-                let dot = item.rect.insetBy(dx: 9, dy: 8)
+                let side: CGFloat = 14
+                let dot = CGRect(x: item.rect.midX - side / 2, y: item.rect.midY - side / 2, width: side, height: side)
                 (session?.color ?? .systemRed).setFill()
                 NSBezierPath(ovalIn: dot).fill()
                 NSColor.white.withAlphaComponent(0.75).setStroke()
@@ -901,40 +884,38 @@ final class SelectionView: NSView, NSTextViewDelegate {
             if let value = item.value {
                 let attributes: [NSAttributedString.Key: Any] = [
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
-                    .foregroundColor: NSColor.white.withAlphaComponent(0.9)
+                    .foregroundColor: NSColor.white.withAlphaComponent(0.95)
                 ]
                 let size = (value as NSString).size(withAttributes: attributes)
                 (value as NSString).draw(at: CGPoint(x: item.rect.midX - size.width / 2,
-                                                    y: item.rect.midY - size.height / 2),
+                                                     y: item.rect.midY - size.height / 2),
                                          withAttributes: attributes)
             } else if let image = Self.symbol(item.symbol) {
                 let size = image.size
-                image.draw(in: CGRect(x: item.rect.midX - size.width / 2,
-                                      y: item.rect.midY - size.height / 2,
-                                      width: size.width,
-                                      height: size.height))
+                let dest = CGRect(x: item.rect.midX - size.width / 2,
+                                  y: item.rect.midY - size.height / 2,
+                                  width: size.width,
+                                  height: size.height)
+                image.draw(in: dest, from: .zero, operation: .sourceOver,
+                           fraction: item.disabled ? 0.35 : 1.0,
+                           respectFlipped: true, hints: nil)
             }
         }
 
-        // A hairline between the drawing tools and the commit actions.
-        if items.count > AnnotationTool.allCases.count {
-            let boundary = items[AnnotationTool.allCases.count]
+        for sepX in layout.separators {
             let line = NSBezierPath()
-            line.move(to: CGPoint(x: boundary.rect.minX - 6, y: background.minY + 7))
-            line.line(to: CGPoint(x: boundary.rect.minX - 6, y: background.maxY - 7))
+            line.move(to: CGPoint(x: sepX, y: background.minY + 7))
+            line.line(to: CGPoint(x: sepX, y: background.maxY - 7))
             line.lineWidth = 1
-            NSColor.white.withAlphaComponent(0.14).setStroke()
+            NSColor.white.withAlphaComponent(0.16).setStroke()
             line.stroke()
         }
 
-        // An icon at 17 pt cannot say which tool it is — mosaic and blur read
-        // alike — so hovering names it, with the digit that selects it.
         if barHover >= 0, barHover < items.count {
             drawTooltip(for: items[barHover], bar: background)
         }
     }
 
-    /// Pops the palette next to the swatch button.
     private func showPalette() {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -952,9 +933,12 @@ final class SelectionView: NSView, NSTextViewDelegate {
 
     @objc private func chooseColour(_ sender: NSMenuItem) {
         guard let colour = sender.representedObject as? NSColor else { return }
-        session?.color = colour
-        // A caption being typed should change with the palette too.
-        if let editor = textEditor { applyFont(size: session?.textSize ?? 26, to: editor); editor.textColor = colour }
+        session?.setColor(colour)
+        if let editor = textEditor {
+            applyFont(size: session?.textSize ?? 26, to: editor)
+            editor.textColor = colour
+            editor.insertionPointColor = colour
+        }
         needsDisplay = true
     }
 
@@ -998,39 +982,57 @@ final class SelectionView: NSView, NSTextViewDelegate {
                   withAttributes: attributes)
     }
 
-    private func updateBarHover() {
+    private func updateHoverAndCursor() {
         var next = -1
-        if let selection = session?.selection(on: shot.screen), session?.mode == .markup, let point = cursor {
+        let selection = session?.selection(on: shot.screen)
+        if let selection, session?.mode == .markup, let point = cursor {
             for (index, item) in barItems(for: selection).enumerated() where item.rect.contains(point) {
                 next = index
             }
         }
-        var caption: Int?
-        if next < 0, session?.mode == .markup, let point = cursor, movingTextIndex == nil {
-            caption = session?.textShapeIndex(at: point)
+        var caption: UUID?
+        if next < 0, session?.mode == .markup, let point = cursor, movingShapeID == nil, grab == nil {
+            if session?.tool == nil || session?.tool == .text {
+                caption = session?.textShapeID(at: point, imageSize: bounds.size)
+            }
         }
-        if next != barHover || caption != captionHover {
+        if next != barHover || caption != captionHoverID {
             barHover = next
-            captionHover = caption
+            captionHoverID = caption
             needsDisplay = true
         }
-        if caption != nil { NSCursor.openHand.set() }
+
+        // Context-sensitive cursor updates.
+        if next >= 0 {
+            NSCursor.arrow.set()
+        } else if caption != nil {
+            NSCursor.openHand.set()
+        } else if let selection, let point = cursor, session?.mode == .markup, session?.tool == nil {
+            if let h = handle(at: point, in: selection) {
+                cursor(for: h).set()
+            } else if session?.shapeID(at: point, imageSize: bounds.size) != nil || selection.contains(point) {
+                NSCursor.openHand.set()
+            } else {
+                NSCursor.crosshair.set()
+            }
+        } else if session?.tool == .text {
+            NSCursor.iBeam.set()
+        } else {
+            NSCursor.crosshair.set()
+        }
     }
 
     private func perform(_ action: BarAction) {
-        // Whatever the button did, this click is spent: the release must not be
-        // read as "resize the selection".
         consumedClick = true
-        // Switching tools (or undoing) must not throw away a caption being typed.
         commitPendingText()
         switch action {
         case .tool(let tool):
             DebugLog.log("perform tool=\(tool)")
-            // Clicking the active tool again returns to plain selection.
             session?.setTool(session?.tool == tool ? nil : tool)
             needsDisplay = true
-        case .undo:
-            session?.undo()
+        case .undo: session?.undo()
+        case .redo: session?.redo()
+        case .ocr: session?.commit(.ocr)
         case .copy: session?.commit(.copyAndSave)
         case .pin: session?.commit(.pin)
         case .scroll: session?.beginScrollFromBar()
@@ -1046,8 +1048,6 @@ final class SelectionView: NSView, NSTextViewDelegate {
             DebugLog.log("missing symbol: \(name)")
             return nil
         }
-        // Ask the symbol itself for white: drawing a template into an image and
-        // tinting afterwards kept the glyphs dark on the dark bar.
         let config = NSImage.SymbolConfiguration(paletteColors: [.white])
             .applying(NSImage.SymbolConfiguration(pointSize: 14, weight: .regular))
         guard let configured = base.withSymbolConfiguration(config) else { return nil }
@@ -1076,77 +1076,117 @@ final class SelectionView: NSView, NSTextViewDelegate {
     private func drawMagnifier() {
         guard let cursor = activeCursor, let sampler else { return }
 
-        let sourceWidth: CGFloat = 16
+        let sourceWidth: CGFloat = 17
         let sourceHeight: CGFloat = 11
         let zoom: CGFloat = 8
-        let boxSize = NSSize(width: sourceWidth * zoom, height: sourceHeight * zoom)
+        let gridSize = NSSize(width: sourceWidth * zoom, height: sourceHeight * zoom)
 
-        var origin = CGPoint(x: cursor.x + 24, y: cursor.y + 24)
-        if origin.x + boxSize.width > bounds.maxX - 8 {
-            origin.x = cursor.x - boxSize.width - 24
-        }
-        if origin.y + boxSize.height + 56 > bounds.maxY - 8 {
-            origin.y = cursor.y - boxSize.height - 24
-        }
-        let box = CGRect(origin: origin, size: boxSize)
-
-        // Colour under the pointer, at pixel resolution.
         let px = Int(cursor.x * shot.scale)
         let py = Int(cursor.y * shot.scale)
         let colour = sampler.rgb(x: px, y: py)
 
-        NSColor.black.withAlphaComponent(0.85).setFill()
-        NSBezierPath(roundedRect: box.insetBy(dx: -3, dy: -3), xRadius: 8, yRadius: 8).fill()
+        let hex = colour.map { String(format: "#%02X%02X%02X", $0.0, $0.1, $0.2) } ?? "—"
+        let label = "\(hex)  \(px), \(py)"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let labelSize = (label as NSString).size(withAttributes: attributes)
 
-        let halfW = sourceWidth / 2 * shot.scale
-        let halfH = sourceHeight / 2 * shot.scale
-        var source = CGRect(x: CGFloat(px) - halfW,
+        let pad: CGFloat = 6
+        let footerHeight: CGFloat = 24
+        let swatchSize: CGFloat = 14
+        let footerContentWidth = swatchSize + 7 + labelSize.width
+        let cardWidth = max(gridSize.width, ceil(footerContentWidth)) + pad * 2
+        let cardHeight = pad + gridSize.height + 6 + footerHeight + pad
+
+        // Account for the full card dimensions (including hex + coordinates)
+        // when flipping away from the right or bottom edge.
+        var origin = CGPoint(x: cursor.x + 22, y: cursor.y + 22)
+        if origin.x + cardWidth > bounds.maxX - 8 {
+            origin.x = cursor.x - cardWidth - 22
+        }
+        if origin.y + cardHeight > bounds.maxY - 8 {
+            origin.y = cursor.y - cardHeight - 22
+        }
+        origin.x = max(8, min(origin.x, bounds.maxX - cardWidth - 8))
+        origin.y = max(8, min(origin.y, bounds.maxY - cardHeight - 8))
+
+        let card = CGRect(origin: origin, size: NSSize(width: cardWidth, height: cardHeight))
+        let box = CGRect(x: card.minX + (cardWidth - gridSize.width) / 2,
+                         y: card.minY + pad,
+                         width: gridSize.width,
+                         height: gridSize.height)
+
+        // Unified dark rounded capsule covering both the pixel grid and readout.
+        NSColor(calibratedWhite: 0.08, alpha: 0.90).setFill()
+        NSBezierPath(roundedRect: card, xRadius: 9, yRadius: 9).fill()
+        NSColor.white.withAlphaComponent(0.14).setStroke()
+        let cardBorder = NSBezierPath(roundedRect: card.insetBy(dx: 0.5, dy: 0.5), xRadius: 9, yRadius: 9)
+        cardBorder.lineWidth = 1
+        cardBorder.stroke()
+
+        let halfW = floor(sourceWidth / 2)
+        let halfH = floor(sourceHeight / 2)
+        let source = CGRect(x: CGFloat(px) - halfW,
                             y: CGFloat(py) - halfH,
-                            width: halfW * 2,
-                            height: halfH * 2).integral
-        source = source.intersection(CGRect(x: 0, y: 0,
-                                            width: CGFloat(shot.image.width),
-                                            height: CGFloat(shot.image.height)))
-        if let crop = shot.image.cropping(to: source), source.width > 0, source.height > 0 {
-            let image = NSImage(cgImage: crop, size: NSSize(width: source.width, height: source.height))
-            let previous = NSGraphicsContext.current?.imageInterpolation ?? .high
-            NSGraphicsContext.current?.imageInterpolation = .none
+                            width: sourceWidth,
+                            height: sourceHeight)
+            .intersection(CGRect(x: 0, y: 0,
+                                 width: CGFloat(shot.image.width),
+                                 height: CGFloat(shot.image.height)))
+        if source.width > 0, source.height > 0,
+           let crop = shot.image.cropping(to: source),
+           let cg = NSGraphicsContext.current?.cgContext {
             NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(roundedRect: box, xRadius: 6, yRadius: 6).addClip()
-            image.draw(in: box)
+            NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5).addClip()
+            cg.interpolationQuality = .none
+            cg.translateBy(x: 0, y: box.minY + box.maxY)
+            cg.scaleBy(x: 1, y: -1)
+            cg.draw(crop, in: box)
             NSGraphicsContext.restoreGraphicsState()
-            NSGraphicsContext.current?.imageInterpolation = previous
         }
 
-        // Crosshair in the middle of the magnified patch.
+        // Crosshair + exact 1-pixel target square in the centre.
         let cross = NSBezierPath()
         cross.lineWidth = 1
         cross.move(to: CGPoint(x: box.midX, y: box.minY))
         cross.line(to: CGPoint(x: box.midX, y: box.maxY))
         cross.move(to: CGPoint(x: box.minX, y: box.midY))
         cross.line(to: CGPoint(x: box.maxX, y: box.midY))
-        NSColor.white.withAlphaComponent(0.55).setStroke()
+        NSColor.white.withAlphaComponent(0.45).setStroke()
         cross.stroke()
 
-        // Swatch + hex + pixel coordinate.
-        let swatch = CGRect(x: box.minX, y: box.maxY + 8, width: 16, height: 16)
+        let centerPixel = CGRect(x: box.midX - zoom / 2, y: box.midY - zoom / 2, width: zoom, height: zoom)
+        NSColor.white.withAlphaComponent(0.95).setStroke()
+        let pixelOutline = NSBezierPath(rect: centerPixel.insetBy(dx: -0.5, dy: -0.5))
+        pixelOutline.lineWidth = 1.2
+        pixelOutline.stroke()
+
+        // Swatch + hex + pixel coordinate inside the dark capsule footer.
+        let footerY = box.maxY + 6 + (footerHeight - swatchSize) / 2
+        let swatch = CGRect(x: card.minX + pad + 2, y: footerY, width: swatchSize, height: swatchSize)
         if let colour {
-            NSColor(srgbRed: CGFloat(colour.0) / 255,
-                    green: CGFloat(colour.1) / 255,
-                    blue: CGFloat(colour.2) / 255,
-                    alpha: 1).setFill()
+            let swatchColor: NSColor
+            if let cg = CGColor(colorSpace: sampler.colorSpace,
+                                components: [CGFloat(colour.0) / 255,
+                                             CGFloat(colour.1) / 255,
+                                             CGFloat(colour.2) / 255, 1]),
+               let ns = NSColor(cgColor: cg) {
+                swatchColor = ns
+            } else {
+                swatchColor = NSColor(srgbRed: CGFloat(colour.0) / 255,
+                                      green: CGFloat(colour.1) / 255,
+                                      blue: CGFloat(colour.2) / 255, alpha: 1)
+            }
+            swatchColor.setFill()
             NSBezierPath(roundedRect: swatch, xRadius: 3, yRadius: 3).fill()
-            NSColor.white.withAlphaComponent(0.25).setStroke()
+            NSColor.white.withAlphaComponent(0.35).setStroke()
             NSBezierPath(roundedRect: swatch, xRadius: 3, yRadius: 3).stroke()
         }
 
-        let hex = colour.map { String(format: "#%02X%02X%02X", $0.0, $0.1, $0.2) } ?? "—"
-        let label = "\(hex)   \(px), \(py)"
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: NSColor.white
-        ]
-        (label as NSString).draw(at: CGPoint(x: swatch.maxX + 7, y: swatch.minY + 2),
+        let labelY = box.maxY + 6 + (footerHeight - labelSize.height) / 2
+        (label as NSString).draw(at: CGPoint(x: swatch.maxX + 7, y: labelY),
                                  withAttributes: attributes)
     }
 }

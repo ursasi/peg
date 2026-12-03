@@ -22,7 +22,6 @@ enum LineSize: String, CaseIterable {
 }
 
 enum ShelfMetrics {
-    /// Small / medium / large, remembered between launches.
     static var lineSize: LineSize {
         get { LineSize(rawValue: UserDefaults.standard.string(forKey: "lineSize") ?? "") ?? .medium }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "lineSize") }
@@ -30,20 +29,16 @@ enum ShelfMetrics {
 
     static var scale: CGFloat { lineSize.scale }
 
-    /// How long the pointer has to rest on the top edge before the line drops.
-    /// 0 means the line comes down the moment the pointer touches the edge.
     static var dwell: TimeInterval {
         get { UserDefaults.standard.object(forKey: "shelfDwell") as? Double ?? 0.35 }
         set { UserDefaults.standard.set(newValue, forKey: "shelfDwell") }
     }
 
-    /// How long the line stays up after the pointer leaves it.
     static var linger: TimeInterval {
         get { UserDefaults.standard.object(forKey: "shelfLinger") as? Double ?? 0.3 }
         set { UserDefaults.standard.set(newValue, forKey: "shelfLinger") }
     }
 
-    /// Presets offered in settings; a stored value is snapped to the nearest.
     static let dwellChoices: [TimeInterval] = [0, 0.2, 0.35, 0.6, 1]
     static let lingerChoices: [TimeInterval] = [0, 0.3, 0.6, 1.2, 2]
 
@@ -55,30 +50,25 @@ enum ShelfMetrics {
     static var pegHeight: CGFloat { (15 * scale).rounded() }
     static var inset: CGFloat { max(3, (5 * scale).rounded()) }
     static var gap: CGFloat { (30 * scale).rounded() }
-    /// How far below the rope the top edge of the paper sits. The peg grips
-    /// across this gap, which is what makes it read as "hung" rather than
-    /// "floating in front of a line".
     static var ropeOffset: CGFloat { (4 * scale).rounded() }
     static var side: CGFloat { (26 * scale).rounded() }
-    /// A line of tiny type under every sheet: when it was taken.
-    static var stampHeight: CGFloat { (11 * scale).rounded() }
+    /// Space below the paper frame for the timestamp capsule.
+    static var stampHeight: CGFloat { (18 * scale).rounded() }
+    /// Extra padding inside each ThumbView so shadows and the blue selection
+    /// ring never clip at the view's edges.
+    static let shadowMargin: CGFloat = 10
 }
 
-/// The clothesline: a rope that sags under the menu bar with shots pegged to
-/// it. The look follows Tendedero's rope: a parabola, a dark pass for the
-/// shadow, a mid-grey core and a faint highlight, fading out at both ends.
+/// The clothesline: a rope that sags under the menu bar with shots pegged to it.
 final class ShelfContentView: NSView {
     static let ropeTop: CGFloat = 22
     static var ropeSag: (CGFloat) -> CGFloat = { width in min(30, width * 0.018) }
 
     static var height: CGFloat {
         ropeTop + 30 + ShelfMetrics.pegHeight + ShelfMetrics.cardMaxHeight
-            + ShelfMetrics.inset * 2 + ShelfMetrics.stampHeight + 10
+            + ShelfMetrics.inset * 2 + ShelfMetrics.stampHeight + ShelfMetrics.shadowMargin + 12
     }
 
-    /// A slow travelling ripple on top of the sag. Zero at both ends so the
-    /// line stays pinned off-screen, and it never swings more than a couple of
-    /// points, so the sheets still look hung rather than floating.
     static var wavePhase: CGFloat = 0
     static var waveAmplitude: CGFloat { 4 * ShelfMetrics.scale }
     static var waveLength: CGFloat { 240 * ShelfMetrics.scale }
@@ -87,9 +77,6 @@ final class ShelfContentView: NSView {
         guard width > 0 else { return ropeTop }
         let f = min(1, max(0, x / width))
         let sag = 4 * ropeSag(width) * f * (1 - f)
-        // Only the last couple of percent at each end are flattened, so the
-        // line reads as a wave even when the cards have scrolled away from the
-        // edges. The ends themselves fade out (see RopeView).
         let pinned = min(1, min(f, 1 - f) * 40)
         let phase = x / waveLength * 2 * .pi + wavePhase
         return ropeTop + sag + sin(phase) * waveAmplitude * pinned
@@ -111,6 +98,8 @@ final class ShelfContentView: NSView {
     private var wavePaused = false
 
     var onCopy: ((ShotItem) -> Void)?
+    var onEdit: ((ShotItem) -> Void)?
+    var onOCR: ((ShotItem) -> Void)?
     var onOpen: ((ShotItem) -> Void)?
     var onSaveToDesktop: ((ShotItem) -> Void)?
     var onReveal: ((ShotItem) -> Void)?
@@ -148,14 +137,10 @@ final class ShelfContentView: NSView {
         scroll.onScroll = { [weak self] in
             guard let self else { return }
             self.previewClosed()
-            // Cards are hung on the rope by x, so scrolling has to re-lay them
-            // out: their height and tilt both depend on where they now sit.
-            self.strip.needsLayout = true
+            self.strip.updateWavePositions()
         }
         addSubview(scroll)
 
-        // Behind the cards: a rope is occluded by the paper hanging on it,
-        // and the peg is drawn on the card so it appears to grip the line.
         let rope = RopeView(frame: bounds)
         rope.autoresizingMask = [.width, .height]
         addSubview(rope, positioned: .below, relativeTo: scroll)
@@ -163,6 +148,8 @@ final class ShelfContentView: NSView {
 
         strip.host = self
         strip.onCopy = { [weak self] item in self?.onCopy?(item) }
+        strip.onEdit = { [weak self] item in self?.onEdit?(item) }
+        strip.onOCR = { [weak self] item in self?.onOCR?(item) }
         strip.onOpen = { [weak self] item in self?.onOpen?(item) }
         strip.onSaveToDesktop = { [weak self] item in self?.onSaveToDesktop?(item) }
         strip.onReveal = { [weak self] item in self?.onReveal?(item) }
@@ -175,20 +162,9 @@ final class ShelfContentView: NSView {
 
     override var isFlipped: Bool { true }
 
-    /// Hangs the newest sheet on the line; called once the line is on screen.
-    func dropInNewest() {
-        strip.dropInNewest()
-    }
-
-    /// The whole line has just come down: let every sheet settle onto the rope,
-    /// one behind the next.
-    func settleAll() {
-        strip.enterAll()
-    }
-
-    func clearSelection() {
-        strip.clearSelection()
-    }
+    func dropInNewest() { strip.dropInNewest() }
+    func settleAll() { strip.enterAll() }
+    func clearSelection() { strip.clearSelection() }
 
     func setItems(_ items: [ShotItem]) {
         strip.setItems(items)
@@ -199,25 +175,40 @@ final class ShelfContentView: NSView {
         DispatchQueue.main.async { [weak self] in self?.scrollToNewest() }
     }
 
-    /// The rope only ripples while the line is on screen.
+    func insertNewest(_ item: ShotItem, dropping dropped: [URL]) {
+        strip.insertNewest(item, dropping: dropped)
+        let isEmpty = strip.isEmpty
+        emptyLabel.isHidden = !isEmpty
+        scroll.isHidden = isEmpty
+        needsLayout = true
+        needsDisplay = true
+        DispatchQueue.main.async { [weak self] in self?.scrollToNewest() }
+    }
+
+    func removeItem(url: URL) {
+        strip.removeItem(url: url)
+        let isEmpty = strip.isEmpty
+        emptyLabel.isHidden = !isEmpty
+        scroll.isHidden = isEmpty
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    /// The rope only ripples while the line is on screen. Cards update via
+    /// GPU `CALayer` transforms (zero bitmap redraws per frame).
     func startWave() {
-        // The hints quote whatever the shortcuts are bound to right now, so a
-        // rebind in settings is picked up the next time the line drops.
         refreshHints()
         guard waveTimer == nil else { return }
-        // A line that slid away while the pointer was on a sheet must ripple
-        // again when it comes back.
         wavePaused = false
-        // 12 fps is plenty for a rope that drifts a few points a second; the
-        // old 24 fps doubled the redraw cost for motion nobody could see.
-        let timer = Timer(timeInterval: 1.0 / 12.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.wavePaused else { return }
-                ShelfContentView.wavePhase += 0.12
+                ShelfContentView.wavePhase += 0.08
                 self.ropeView?.needsDisplay = true
-                self.strip.needsLayout = true
+                self.strip.updateWavePositions()
             }
         }
+        timer.tolerance = 0.015
         RunLoop.main.add(timer, forMode: .common)
         waveTimer = timer
     }
@@ -227,33 +218,26 @@ final class ShelfContentView: NSView {
         waveTimer = nil
     }
 
-    /// A resting pointer needs a still line: the preview is placed once, and a
-    /// moving sheet would slide out from under it.
     func pauseWave(_ paused: Bool) {
         wavePaused = paused
     }
 
     private func scrollToNewest() {
-        guard !strip.isHidden else { return }
+        guard !scroll.isHidden else { return }
         let clip = scroll.contentView
         let maxX = max(0, strip.frame.width - clip.bounds.width)
         guard maxX > 0 else { return }
         clip.scroll(to: NSPoint(x: maxX, y: 0))
         scroll.reflectScrolledClipView(clip)
-        strip.needsLayout = true
+        strip.updateWavePositions()
     }
 
     private func previewClosed() {
         strip.closePreviews()
     }
 
-    func debugPreview(_ index: Int) {
-        strip.debugPreview(index)
-    }
-
-    func debugHover(_ index: Int) {
-        strip.debugHover(index)
-    }
+    func debugPreview(_ index: Int) { strip.debugPreview(index) }
+    func debugHover(_ index: Int) { strip.debugHover(index) }
 
     func debugScroll(_ x: CGFloat) {
         let clip = scroll.contentView
@@ -270,8 +254,6 @@ final class ShelfContentView: NSView {
         header.frame.origin = NSPoint(x: side, y: 4)
         hint.sizeToFit()
         hint.frame.origin = NSPoint(x: bounds.width - hint.frame.width - side, y: 5)
-        // The pill behind the hint is painted by this view, so it has to be
-        // redrawn whenever the label moves or changes length.
         needsDisplay = true
         emptyLabel.sizeToFit()
         emptyLabel.frame.origin = NSPoint(
@@ -284,8 +266,6 @@ final class ShelfContentView: NSView {
         strip.needsLayout = true
     }
 
-    /// The line used to advertise ⌃⌥X and ⌃⌥S in fixed text, which went stale as
-    /// soon as either shortcut was rebound.
     func refreshHints() {
         let snip = ShortcutStore.shortcut(for: .snip).display
         let line = ShortcutStore.shortcut(for: .shelf).display
@@ -295,10 +275,6 @@ final class ShelfContentView: NSView {
                                                      size: 12, alpha: 0.8)
     }
 
-    /// The hint sits over whatever happens to be behind the line — menu bar
-    /// extras, a busy window — and plain white type disappeared against a light
-    /// background. It gets its own dark pill, drawn here so the label itself
-    /// still paints on top of it.
     override func draw(_ dirtyRect: NSRect) {
         guard !hint.isHidden, hint.frame.width > 0 else { return }
         let pill = hint.frame.insetBy(dx: -9, dy: -4)
@@ -319,22 +295,18 @@ final class ShelfContentView: NSView {
     }
 }
 
-/// The rope itself, drawn above the cards so nothing can cover it.
+/// The rope itself, drawn behind the cards.
 final class RopeView: NSView {
     override var isFlipped: Bool { true }
-
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
         let width = bounds.width
         guard width > 0 else { return }
 
-        // One path for the whole rope, stroked three times. The old version
-        // stroked ~200 separate segments with a fresh NSShadow each, which cost
-        // more than everything else on screen put together.
         let startX: CGFloat = -24
         let endX = width + 24
-        let steps = 160
+        let steps = 140
         let path = NSBezierPath()
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
@@ -344,19 +316,14 @@ final class RopeView: NSView {
             path.line(to: NSPoint(x: x, y: ShelfContentView.ropeY(x: x, width: width)))
         }
 
-        // A dark underlay instead of an NSShadow: a blur pass per frame was the
-        // most expensive thing in the animation, and at 2pt the difference is
-        // invisible.
         path.lineWidth = 3.0
         NSColor.black.withAlphaComponent(0.34).setStroke()
         path.stroke()
 
-        // Core.
         path.lineWidth = 2.0
         NSColor(white: 0.58, alpha: 0.95).setStroke()
         path.stroke()
 
-        // Highlight, nudged up by a hair.
         if let highlight = path.copy() as? NSBezierPath {
             highlight.transform(using: AffineTransform(translationByX: 0, byY: -0.7))
             highlight.lineWidth = 0.6
@@ -366,7 +333,6 @@ final class RopeView: NSView {
     }
 }
 
-/// Vertical wheel scrolls the shelf sideways, which is what a plain mouse has.
 final class HorizontalScrollView: NSScrollView {
     var onScroll: (() -> Void)?
 
@@ -388,16 +354,15 @@ final class HorizontalScrollView: NSScrollView {
 final class ThumbStrip: NSView {
     weak var host: NSView?
     private var thumbs: [ThumbView] = []
-    /// Cards picked with ⌘. Dragging any picked card hands all of them to the
-    /// drop target at once.
     private(set) var selection: Set<URL> = []
-    /// One hover target for the whole line. Each card used to schedule its own
-    /// preview, so sweeping across a few of them queued several of them and the
-    /// last one to fire was not necessarily the one under the pointer.
     private weak var hovered: ThumbView?
     private var previewWork: DispatchWorkItem?
 
+    var isEmpty: Bool { thumbs.isEmpty }
+
     var onCopy: ((ShotItem) -> Void)?
+    var onEdit: ((ShotItem) -> Void)?
+    var onOCR: ((ShotItem) -> Void)?
     var onOpen: ((ShotItem) -> Void)?
     var onSaveToDesktop: ((ShotItem) -> Void)?
     var onReveal: ((ShotItem) -> Void)?
@@ -406,28 +371,30 @@ final class ThumbStrip: NSView {
 
     override var isFlipped: Bool { true }
 
+    private func makeThumb(for item: ShotItem) -> ThumbView {
+        let view = ThumbView(item: item)
+        view.isSelected = selection.contains(item.url)
+        view.onCopy = { [weak self] in self?.onCopy?(item) }
+        view.onEdit = { [weak self] in self?.onEdit?(item) }
+        view.onOCR = { [weak self] in self?.onOCR?(item) }
+        view.onOpen = { [weak self] in self?.onOpen?(item) }
+        view.onSaveToDesktop = { [weak self] in self?.onSaveToDesktop?(item) }
+        view.onReveal = { [weak self] in self?.onReveal?(item) }
+        view.onTrash = { [weak self] in self?.onTrash?(item) }
+        view.onPin = { [weak self] in self?.onPin?(item) }
+        view.strip = self
+        return view
+    }
+
     func setItems(_ items: [ShotItem]) {
         let previous = Set(thumbs.map { $0.item.url })
         thumbs.forEach { $0.removeFromSuperview() }
         selection.formIntersection(Set(items.map(\.url)))
 
-        // Oldest on the left, newest on the right, so the new one lands at the
-        // end of the line and older ones scroll in from the left.
         thumbs = items.reversed().map { item in
-            let view = ThumbView(item: item)
-            view.isSelected = selection.contains(item.url)
-            view.onCopy = { [weak self] in self?.onCopy?(item) }
-            view.onOpen = { [weak self] in self?.onOpen?(item) }
-            view.onSaveToDesktop = { [weak self] in self?.onSaveToDesktop?(item) }
-            view.onReveal = { [weak self] in self?.onReveal?(item) }
-            view.onTrash = { [weak self] in self?.onTrash?(item) }
-            view.onPin = { [weak self] in self?.onPin?(item) }
-            view.strip = self
+            let view = makeThumb(for: item)
             addSubview(view)
-            // With the line off screen the fall would happen where nobody can
-            // see it; `flash()` asks for it again once the panel is up.
-            if !previous.isEmpty, !previous.contains(item.url),
-               host?.window?.isVisible == true {
+            if !previous.isEmpty, !previous.contains(item.url), host?.window?.isVisible == true {
                 view.dropIn()
             }
             return view
@@ -436,7 +403,44 @@ final class ThumbStrip: NSView {
         needsLayout = true
     }
 
-    /// Debug hook: show the hover preview for one sheet.
+    /// Incrementally appends one new card at the right end of the rope without
+    /// rebuilding or invalidating caches on any existing cards.
+    func insertNewest(_ item: ShotItem, dropping dropped: [URL]) {
+        if !dropped.isEmpty {
+            let droppedSet = Set(dropped)
+            thumbs.removeAll { thumb in
+                if droppedSet.contains(thumb.item.url) {
+                    thumb.removeFromSuperview()
+                    selection.remove(thumb.item.url)
+                    return true
+                }
+                return false
+            }
+        }
+        let view = makeThumb(for: item)
+        addSubview(view)
+        thumbs.append(view)
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+        if host?.window?.isVisible == true {
+            DispatchQueue.main.async { [weak view] in view?.dropIn() }
+        }
+    }
+
+    func removeItem(url: URL) {
+        selection.remove(url)
+        thumbs.removeAll { thumb in
+            if thumb.item.url == url {
+                if hovered === thumb { pointer(on: nil) }
+                thumb.removeFromSuperview()
+                return true
+            }
+            return false
+        }
+        invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
     func debugPreview(_ index: Int) {
         guard index >= 0, index < thumbs.count else { return }
         thumbs[index].debugPreview()
@@ -449,7 +453,6 @@ final class ThumbStrip: NSView {
         PreviewPanel.shared.hide()
     }
 
-    /// The pointer entered a card (`thumb`), or left the line (`nil`).
     func pointer(on thumb: ThumbView?) {
         guard hovered !== thumb else { return }
         hovered = thumb
@@ -460,20 +463,19 @@ final class ThumbStrip: NSView {
             PreviewPanel.shared.hide(after: 0.14)
             return
         }
-        // Sheet-to-sheet moves fire an exit and an entry in one go; without
-        // this the exit's scheduled hide lands after the new preview is up.
         PreviewPanel.shared.cancelHide()
         let work = DispatchWorkItem { [weak self, weak thumb] in
-            guard let self, let thumb, self.hovered === thumb else { return }
-            thumb.showPreviewNow()
+            MainActor.assumeIsolated {
+                guard let self, let thumb, self.hovered === thumb else { return }
+                thumb.showPreviewNow()
+            }
         }
         previewWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
     }
 
     // MARK: - Selection
 
-    /// ⌘-click on a card: add it to the picked set, or take it out again.
     func toggleSelection(_ thumb: ThumbView) {
         if selection.contains(thumb.item.url) {
             selection.remove(thumb.item.url)
@@ -483,43 +485,31 @@ final class ThumbStrip: NSView {
         thumb.isSelected = selection.contains(thumb.item.url)
     }
 
-    /// A plain press elsewhere drops the pick, the way a Finder window does.
     func clearSelection() {
         guard !selection.isEmpty else { return }
         selection.removeAll()
         for thumb in thumbs { thumb.isSelected = false }
     }
 
-    /// A click on the rope or the empty part of the line is a click outside the
-    /// picked cards, so it drops the pick instead of leaving the blue frames
-    /// behind for ever.
     override func mouseDown(with event: NSEvent) {
         clearSelection()
         super.mouseDown(with: event)
     }
 
-    /// What a drag starting on `thumb` should carry. A picked card carries the
-    /// whole pick; an unpicked one carries just itself.
     func dragItems(for thumb: ThumbView) -> [ShotItem] {
         guard selection.contains(thumb.item.url) else { return [thumb.item] }
         let picked = thumbs.filter { selection.contains($0.item.url) }.map(\.item)
         return picked.isEmpty ? [thumb.item] : picked
     }
 
-    /// Drops the newest sheet onto the rope (the last one in layout order).
-    func dropInNewest() {
-        thumbs.last?.dropIn()
-    }
+    func dropInNewest() { thumbs.last?.dropIn() }
 
-    /// The line just slid in: the sheets fade up onto the rope one after the
-    /// other, oldest to newest, as if the rope were being unrolled.
     func enterAll() {
         for (index, thumb) in thumbs.enumerated() {
-            thumb.enter(after: 0.06 + Double(index) * 0.022)
+            thumb.enter(after: 0.04 + Double(index) * 0.018)
         }
     }
 
-    /// Debug hook: pretend the pointer is on one card.
     func debugHover(_ index: Int) {
         guard index >= 0, index < thumbs.count else {
             pointer(on: nil)
@@ -528,9 +518,14 @@ final class ThumbStrip: NSView {
         pointer(on: thumbs[index])
     }
 
+    private var effectiveGap: CGFloat {
+        max(6, ShelfMetrics.gap - ShelfMetrics.shadowMargin * 2)
+    }
+
     override var intrinsicContentSize: NSSize {
-        let widths = thumbs.reduce(0) { $0 + $1.intrinsicContentSize.width + ShelfMetrics.gap }
-        return NSSize(width: max(0, widths - ShelfMetrics.gap + ShelfMetrics.side * 2),
+        let gap = effectiveGap
+        let widths = thumbs.reduce(0) { $0 + $1.intrinsicContentSize.width + gap }
+        return NSSize(width: max(0, widths - gap + ShelfMetrics.side * 2),
                       height: ShelfContentView.height)
     }
 
@@ -539,46 +534,83 @@ final class ThumbStrip: NSView {
         guard !thumbs.isEmpty else { return }
         let visible = superview?.bounds.width ?? bounds.width
         let originInHost = host.map { convert(NSPoint.zero, to: $0) } ?? .zero
+        let gap = effectiveGap
 
-        let total = thumbs.reduce(0) { $0 + $1.intrinsicContentSize.width } 
-            + ShelfMetrics.gap * CGFloat(max(0, thumbs.count - 1))
+        let total = thumbs.reduce(0) { $0 + $1.intrinsicContentSize.width }
+            + gap * CGFloat(max(0, thumbs.count - 1))
         var x = total + ShelfMetrics.side * 2 <= visible
             ? (visible - total) / 2
             : ShelfMetrics.side
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for thumb in thumbs {
             let size = thumb.intrinsicContentSize
             let ropeX = originInHost.x + x + size.width / 2
             let ropeY = ShelfContentView.ropeY(x: ropeX, width: visible)
             let slope = atan(ShelfContentView.ropeSlope(x: ropeX, width: visible))
             thumb.frame = NSRect(x: x,
-                                 y: ropeY + ShelfMetrics.ropeOffset - ShelfMetrics.pegHeight,
+                                 y: ropeY + ShelfMetrics.ropeOffset - ShelfMetrics.pegHeight - ShelfMetrics.shadowMargin,
                                  width: size.width, height: size.height)
-            thumb.tilt = slope + thumb.item.tilt
-            x += size.width + ShelfMetrics.gap
+            thumb.updateTilt(slope + thumb.item.tilt)
+            x += size.width + gap
         }
+        CATransaction.commit()
+    }
+
+    /// Lightweight per-wave tick: updates only visible cards via GPU layer
+    /// transforms without triggering view layout or CPU bitmap redraws.
+    func updateWavePositions() {
+        guard !thumbs.isEmpty else { return }
+        let visibleWidth = superview?.bounds.width ?? bounds.width
+        let visRect = visibleRect
+        let originInHost = host.map { convert(NSPoint.zero, to: $0) } ?? .zero
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for thumb in thumbs {
+            guard thumb.frame.maxX >= visRect.minX - 60,
+                  thumb.frame.minX <= visRect.maxX + 60 else { continue }
+            let ropeX = originInHost.x + thumb.frame.midX
+            let ropeY = ShelfContentView.ropeY(x: ropeX, width: visibleWidth)
+            let slope = atan(ShelfContentView.ropeSlope(x: ropeX, width: visibleWidth))
+            let targetY = ropeY + ShelfMetrics.ropeOffset - ShelfMetrics.pegHeight - ShelfMetrics.shadowMargin
+            if abs(thumb.frame.origin.y - targetY) > 0.1 {
+                thumb.frame.origin.y = targetY
+            }
+            thumb.updateTilt(slope + thumb.item.tilt)
+        }
+        CATransaction.commit()
     }
 }
 
 extension ShotItem {
-    /// A small, stable tilt so the line looks casually hung rather than laid out.
     var tilt: CGFloat {
         var hash: UInt64 = 14_695_981_039_346_656_037
         for byte in url.lastPathComponent.utf8 {
             hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
         }
         let unit = CGFloat(hash % 1000) / 1000 - 0.5
-        return unit * 0.02   // about ±0.6°: hung by hand, not swaying
+        return unit * 0.02
     }
 }
 
+/// One pegged card on the clothesline. The static paper/photo/peg bitmap is
+/// cached once into a GPU `CALayer`, so wave tilting, drop-in, staggered
+/// entrance, and click swing animate purely on Core Animation at 60/120fps.
 final class ThumbView: NSView, NSDraggingSource {
     let item: ShotItem
     weak var strip: ThumbStrip?
-    var tilt: CGFloat = 0 { didSet { needsDisplay = true } }
-    /// Picked with ⌘; drawn with the same blue ring the snip frame uses.
-    var isSelected = false { didSet { needsDisplay = true } }
+    var isSelected = false {
+        didSet {
+            guard isSelected != oldValue else { return }
+            rebuildCardLayer()
+        }
+    }
 
     var onCopy: (() -> Void)?
+    var onEdit: (() -> Void)?
+    var onOCR: (() -> Void)?
     var onOpen: (() -> Void)?
     var onSaveToDesktop: (() -> Void)?
     var onReveal: (() -> Void)?
@@ -586,38 +618,40 @@ final class ThumbView: NSView, NSDraggingSource {
     var onPin: (() -> Void)?
 
     private var hovering = false {
-        didSet { needsDisplay = true }
+        didSet {
+            guard hovering != oldValue else { return }
+            rebuildCardLayer()
+        }
     }
+    private var showCopiedBadge = false {
+        didSet {
+            guard showCopiedBadge != oldValue else { return }
+            rebuildCardLayer()
+        }
+    }
+    private var copiedWork: DispatchWorkItem?
+
     private var dragged = false
-    /// Set by a ⌘-press so the following mouse-up toggles instead of copying.
     private var toggledOnDown = false
     private var pinsOnDrop = false
     private var dragStartScreen: CGPoint = .zero
     private var dragURLs: [URL] = []
-    private var cardCache: CGImage?
-    private var isRenderingCache = false
+
+    private let cardLayer = CALayer()
+    private var currentTilt: CGFloat = 0
     private var cacheSize: NSSize = .zero
-    private var cacheHover = false
-    private var cacheSelected = false
     private var cacheScale: CGFloat = 0
-    private var dropOffset: CGFloat = 0 {
-        didSet { needsDisplay = true }
-    }
-    private var dropTimer: Timer?
-    private var swing: CGFloat = 0 {
-        didSet { needsDisplay = true }
-    }
-    private var swingTimer: Timer?
-    /// 0...1 entrance while the whole line is sliding in.
-    private var entrance: CGFloat = 1 {
-        didSet { needsDisplay = true }
-    }
-    private var entranceTimer: Timer?
 
     init(item: ShotItem) {
         self.item = item
         super.init(frame: .zero)
         toolTip = item.url.lastPathComponent
+        wantsLayer = true
+        layer?.masksToBounds = false
+        cardLayer.isGeometryFlipped = true
+        cardLayer.contentsGravity = .resize
+        cardLayer.masksToBounds = false
+        layer?.addSublayer(cardLayer)
     }
 
     @available(*, unavailable)
@@ -637,75 +671,105 @@ final class ThumbView: NSView, NSDraggingSource {
                 height = width / aspect
             }
         }
-        return NSSize(width: max(44, width) + ShelfMetrics.inset * 2,
-                      height: max(26, height) + ShelfMetrics.inset * 2
-                          + ShelfMetrics.pegHeight + ShelfMetrics.stampHeight)
+        let m = ShelfMetrics.shadowMargin
+        return NSSize(width: max(44, width).rounded() + ShelfMetrics.inset * 2 + m * 2,
+                      height: max(26, height).rounded() + ShelfMetrics.inset * 2
+                          + ShelfMetrics.pegHeight + ShelfMetrics.stampHeight + m * 2)
     }
 
-    // MARK: - Motion
+    override func layout() {
+        super.layout()
+        let m = ShelfMetrics.shadowMargin
+        let pegAnchorY = (m + ShelfMetrics.pegHeight) / max(1, bounds.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardLayer.bounds = bounds
+        cardLayer.anchorPoint = CGPoint(x: 0.5, y: pegAnchorY)
+        cardLayer.position = CGPoint(x: bounds.midX, y: m + ShelfMetrics.pegHeight)
+        cardLayer.transform = CATransform3DMakeRotation(currentTilt, 0, 0, 1)
+        CATransaction.commit()
 
-    /// New shots fall onto the line and swing once they land.
+        let scale = window?.backingScaleFactor ?? 2
+        if cacheSize != bounds.size || cacheScale != scale || cardLayer.contents == nil {
+            rebuildCardLayer()
+        }
+    }
+
+    func updateTilt(_ angle: CGFloat) {
+        guard abs(angle - currentTilt) > 0.0005 else { return }
+        currentTilt = angle
+        cardLayer.transform = CATransform3DMakeRotation(angle, 0, 0, 1)
+    }
+
+    // MARK: - GPU Core Animation Motion
+
     func dropIn() {
-        dropTimer?.invalidate()
-        let start = Date()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let progress = min(1, Date().timeIntervalSince(start) / 0.42)
-            let remaining = (1 - progress) * (1 - progress)
-            self.dropOffset = -64 * remaining
-            if progress >= 1 {
-                timer.invalidate()
-                self.dropTimer = nil
-                self.dropOffset = 0
-                self.nudge(3)
-            }
+        let drop = CABasicAnimation(keyPath: "transform.translation.y")
+        drop.fromValue = -58
+        drop.toValue = 0
+        drop.duration = 0.38
+        drop.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        cardLayer.add(drop, forKey: "drop")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) { [weak self] in
+            MainActor.assumeIsolated { self?.nudge(3.2) }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        dropTimer = timer
     }
 
-    /// The line came down: this sheet lifts onto the rope after `delay`, one
-    /// card behind the next, so the drop reads as weight on a rope.
     func enter(after delay: TimeInterval) {
-        entranceTimer?.invalidate()
-        entrance = 0
-        let begin = Date().addingTimeInterval(max(0, delay))
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let elapsed = Date().timeIntervalSince(begin)
-            guard elapsed >= 0 else { return }
-            let progress = min(1, elapsed / 0.38)
-            self.entrance = 1 - pow(1 - progress, 3)
-            if progress >= 1 {
-                timer.invalidate()
-                self.entranceTimer = nil
-                self.entrance = 1
-                self.nudge(2.2)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        entranceTimer = timer
+        cardLayer.removeAnimation(forKey: "enter")
+        let now = CACurrentMediaTime()
+
+        let opacity = CABasicAnimation(keyPath: "opacity")
+        opacity.fromValue = 0
+        opacity.toValue = 1
+        opacity.duration = 0.28
+
+        let slide = CABasicAnimation(keyPath: "transform.translation.y")
+        slide.fromValue = 14
+        slide.toValue = 0
+        slide.duration = 0.34
+
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 0.94
+        scale.toValue = 1.0
+        scale.duration = 0.34
+
+        let group = CAAnimationGroup()
+        group.animations = [opacity, slide, scale]
+        group.duration = 0.34
+        group.beginTime = now + max(0, delay)
+        group.fillMode = .backwards
+        group.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        cardLayer.add(group, forKey: "enter")
     }
 
-    /// A damped swing around the peg.
     func nudge(_ degrees: CGFloat) {
-        swingTimer?.invalidate()
-        let amplitude = degrees * .pi / 180
-        let start = Date()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let elapsed = Date().timeIntervalSince(start)
-            if elapsed > 1.2 {
-                timer.invalidate()
-                self.swingTimer = nil
-                self.swing = 0
-                return
-            }
-            let decay = exp(-3.2 * elapsed)
-            self.swing = amplitude * decay * sin(2 * .pi * 1.7 * elapsed)
+        let amp = degrees * .pi / 180
+        let swing = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        swing.values = [
+            currentTilt,
+            currentTilt + amp,
+            currentTilt - amp * 0.62,
+            currentTilt + amp * 0.34,
+            currentTilt - amp * 0.16,
+            currentTilt + amp * 0.06,
+            currentTilt
+        ]
+        swing.keyTimes = [0, 0.14, 0.34, 0.54, 0.72, 0.88, 1.0]
+        swing.duration = 0.95
+        swing.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        cardLayer.add(swing, forKey: "swing")
+    }
+
+    private func flashCopied() {
+        showCopiedBadge = true
+        copiedWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.showCopiedBadge = false }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        swingTimer = timer
+        copiedWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
     }
 
     // MARK: - Hover
@@ -738,98 +802,73 @@ final class ThumbView: NSView, NSDraggingSource {
     }
 
     func showPreviewNow() { showPreview() }
-
     func debugPreview() { showPreview() }
 
     private func showPreview() {
         guard !dragged, let window else { return }
-        let onScreen = window.convertToScreen(convert(bounds, to: nil))
+        let m = ShelfMetrics.shadowMargin
+        let visual = bounds.insetBy(dx: m, dy: m)
+        let onScreen = window.convertToScreen(convert(visual, to: nil))
         let screen = window.screen ?? NSScreen.main
         guard let screen else { return }
         let url = item.url
-        // Decoding on the main thread made the whole overlay hitch for the
-        // length of a 5K decode (~190 ms) every time the pointer crossed a
-        // sheet. The panel is presented once the picture is ready.
         Task.detached(priority: .userInitiated) {
-            guard let image = Thumbnailer.make(url, maxPixel: 1600) else { return }
+            guard let cg = Thumbnailer.makeCGImage(url, maxPixel: 1600) else { return }
             await MainActor.run { [weak self] in
                 guard let self, !self.dragged else { return }
+                let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                 PreviewPanel.shared.show(image, url: url, near: onScreen, on: screen)
             }
         }
     }
 
-    // MARK: - Drawing
+    // MARK: - Offscreen Card Rendering (cached once per visual state)
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        let cardTop = ShelfMetrics.pegHeight
-        let card = CGRect(x: 0, y: cardTop,
-                          width: bounds.width,
-                          height: bounds.height - cardTop - ShelfMetrics.stampHeight)
+    private func rebuildCardLayer() {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        cacheSize = bounds.size
+        cacheScale = scale
 
-        // The sheet only changes when its size or hover state does; the rope
-        // animation just rotates it. Caching the drawing turns every animated
-        // frame into one bitmap blit instead of a full redraw (thumbnail
-        // scaling, shadow, text) for each card, twenty-four times a second.
-        let scale = window?.backingScaleFactor ?? 2
-        let stale = cardCache == nil || cacheSize != bounds.size
-            || cacheHover != hovering || cacheSelected != isSelected || cacheScale != scale
+        let pixW = max(1, Int((bounds.width * scale).rounded()))
+        let pixH = max(1, Int((bounds.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil,
+                                         pixelsWide: pixW,
+                                         pixelsHigh: pixH,
+                                         bitsPerSample: 8,
+                                         samplesPerPixel: 4,
+                                         hasAlpha: true,
+                                         isPlanar: false,
+                                         colorSpaceName: .calibratedRGB,
+                                         bytesPerRow: 0,
+                                         bitsPerPixel: 0) else { return }
+        rep.size = bounds.size
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
 
-        if isRenderingCache {
-            // Collecting the cache: draw the sheet at rest, no rotation.
-            drawFrame(card)
-            drawPeg(at: CGPoint(x: card.midX, y: cardTop))
-            return
-        }
-        if stale {
-            cardCache = renderCard(size: bounds.size)
-            cacheSize = bounds.size
-            cacheHover = hovering
-            cacheSelected = isSelected
-            cacheScale = scale
-        }
+        NSGraphicsContext.saveGraphicsState()
+        let flippedCtx = NSGraphicsContext(cgContext: ctx.cgContext, flipped: true)
+        NSGraphicsContext.current = flippedCtx
+        ctx.cgContext.translateBy(x: 0, y: bounds.height)
+        ctx.cgContext.scaleBy(x: 1, y: -1)
 
-        context.saveGState()
-        context.setAlpha(entrance)
-        context.translateBy(x: card.midX,
-                            y: cardTop + dropOffset + (1 - entrance) * 16)
-        context.rotate(by: tilt + swing)
-        // A sheet settling onto the rope grows the last few percent: a fade on
-        // its own reads as a slide, a tiny scale reads as weight.
-        let settle = 0.94 + 0.06 * entrance
-        context.scaleBy(x: settle, y: settle)
-        context.translateBy(x: -card.midX, y: -cardTop)
-        if let cgImage = cardCache {
-            // The cached image comes from cacheDisplay, which renders in the
-            // view's flipped space; CGImage drawing here works in a y-up space,
-            // so mirror it around the middle.
-            context.translateBy(x: 0, y: bounds.midY)
-            context.scaleBy(x: 1, y: -1)
-            context.translateBy(x: 0, y: -bounds.midY)
-            context.interpolationQuality = .high
-            context.draw(cgImage, in: bounds)
-        } else {
-            drawFrame(card)
-            drawPeg(at: CGPoint(x: card.midX, y: cardTop))
-        }
-        context.restoreGState()
+        let m = ShelfMetrics.shadowMargin
+        let cardTop = m + ShelfMetrics.pegHeight
+        let card = CGRect(x: m,
+                          y: cardTop,
+                          width: bounds.width - m * 2,
+                          height: bounds.height - cardTop - ShelfMetrics.stampHeight - m)
+        drawFrame(card)
+        drawPeg(at: CGPoint(x: card.midX, y: cardTop))
+        flippedCtx.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cardLayer.contentsScale = scale
+        cardLayer.contents = rep.cgImage
+        CATransaction.commit()
     }
 
-    /// Uses AppKit's own view caching: it renders through the same path as an
-    /// on-screen draw, so flipped coordinates and the peg's position come out
-    /// right without hand-rolled transform gymnastics.
-    private func renderCard(size: NSSize) -> CGImage? {
-        guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        isRenderingCache = true
-        cacheDisplay(in: bounds, to: rep)
-        isRenderingCache = false
-        return rep.cgImage
-    }
-
-    /// A clothespin: a grip that widens at the top, a coil across the middle
-    /// and two jaws biting the paper. The coil sits on the rope, so the line
-    /// visibly passes *through* the peg rather than behind a floating block.
     private func drawPeg(at point: CGPoint) {
         let scale = ShelfMetrics.scale
         let above = (11 * scale).rounded()
@@ -842,7 +881,6 @@ final class ThumbView: NSView, NSDraggingSource {
         let midX = point.x.rounded()
         let radius = min(2.5 * scale, topWidth / 2)
 
-        // Body: a trapezoid with a rounded top.
         let body = NSBezierPath()
         body.move(to: NSPoint(x: midX - bottomWidth / 2, y: maxY))
         body.line(to: NSPoint(x: midX - topWidth / 2, y: minY + radius))
@@ -857,13 +895,12 @@ final class ThumbView: NSView, NSDraggingSource {
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.40)
         shadow.shadowBlurRadius = 3
-        shadow.shadowOffset = NSSize(width: 0, height: 1.5)
+        shadow.shadowOffset = NSSize(width: 0, height: -1.5)
         shadow.set()
         NSColor(calibratedRed: 0.96, green: 0.94, blue: 0.89, alpha: 1).setFill()
         body.fill()
         NSShadow().set()
 
-        // A soft vertical shading so it does not read as flat paper.
         NSGraphicsContext.saveGraphicsState()
         body.addClip()
         let shade = NSGradient(starting: NSColor(calibratedWhite: 1, alpha: 0.75),
@@ -871,7 +908,6 @@ final class ThumbView: NSView, NSDraggingSource {
         shade?.draw(in: body, angle: -90)
         NSGraphicsContext.restoreGraphicsState()
 
-        // Jaws: the gap between the two legs, opening towards the paper.
         let ropeY = minY + above - ShelfMetrics.ropeOffset
         NSColor(calibratedWhite: 0.45, alpha: 0.75).setFill()
         NSBezierPath(rect: CGRect(x: midX - 0.6 * scale, y: ropeY + 1,
@@ -883,7 +919,6 @@ final class ThumbView: NSView, NSDraggingSource {
         NSColor(calibratedWhite: 0.93, alpha: 1).setFill()
         mouth.fill()
 
-        // Coil, wrapped around the peg right where the rope crosses.
         let coil = CGRect(x: midX - topWidth / 2 - 0.4, y: ropeY - 1.6, width: topWidth + 0.8, height: 3.2)
         NSColor(calibratedWhite: 0.62, alpha: 1).setFill()
         NSBezierPath(roundedRect: coil, xRadius: 1.4, yRadius: 1.4).fill()
@@ -896,17 +931,6 @@ final class ThumbView: NSView, NSDraggingSource {
             wire.stroke()
         }
 
-        // Contact shadow on the paper, so the jaws look like they pinch it.
-        NSGraphicsContext.saveGraphicsState()
-        let jawShadow = NSShadow()
-        jawShadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
-        jawShadow.shadowBlurRadius = 2
-        jawShadow.shadowOffset = NSSize(width: 0, height: 2)
-        jawShadow.set()
-        NSColor.black.withAlphaComponent(0.01).setFill()
-        NSBezierPath(rect: CGRect(x: midX - bottomWidth / 2, y: maxY - 1, width: bottomWidth, height: 1)).fill()
-        NSGraphicsContext.restoreGraphicsState()
-
         NSColor(calibratedWhite: 0.28, alpha: 0.7).setStroke()
         body.lineWidth = 0.8
         body.stroke()
@@ -917,16 +941,14 @@ final class ThumbView: NSView, NSDraggingSource {
         let frameRect = card.insetBy(dx: -outward, dy: -outward)
 
         let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(hovering ? 0.5 : 0.38)
-        shadow.shadowBlurRadius = hovering ? 12 : 7
-        shadow.shadowOffset = NSSize(width: 0, height: hovering ? 6 : 4)
+        shadow.shadowColor = NSColor.black.withAlphaComponent(hovering ? 0.52 : 0.38)
+        shadow.shadowBlurRadius = hovering ? 9 : 6
+        shadow.shadowOffset = NSSize(width: 0, height: hovering ? -4 : -3)
         shadow.set()
 
-        // A paper-white frame, the way a print looks pegged to a line.
-        NSColor(calibratedWhite: 0.97, alpha: 0.96).setFill()
+        NSColor(calibratedWhite: 0.97, alpha: 0.98).setFill()
         let frame = NSBezierPath(roundedRect: frameRect, xRadius: 8, yRadius: 8)
         frame.fill()
-
         NSShadow().set()
 
         let photo = frameRect.insetBy(dx: ShelfMetrics.inset, dy: ShelfMetrics.inset)
@@ -941,8 +963,6 @@ final class ThumbView: NSView, NSDraggingSource {
         border.lineWidth = 1
         border.stroke()
 
-        // The picked card wears the same blue frame as a snip selection, so
-        // "these are the ones that will come with me" is obvious.
         if isSelected {
             let ring = NSBezierPath(roundedRect: frameRect.insetBy(dx: -2.5, dy: -2.5),
                                     xRadius: 10.5, yRadius: 10.5)
@@ -951,14 +971,21 @@ final class ThumbView: NSView, NSDraggingSource {
             ring.stroke()
         }
 
+        if GIFFile.isAnimated(item.url) {
+            drawMediaBadge("GIF", in: frameRect)
+        } else if GIFFile.isVideo(item.url) {
+            drawMediaBadge("MP4", in: frameRect)
+        }
+
+        if showCopiedBadge {
+            drawCopiedOverlay(in: photo)
+        }
+
         drawStamp(below: card)
-        if GIFFile.isAnimated(item.url) { drawGIFBadge(in: frameRect) }
     }
 
-    /// A small "GIF" tag: without it a recording looks like a still capture on
-    /// the line, and only the hover preview reveals that it moves.
-    private func drawGIFBadge(in card: CGRect) {
-        let text = "GIF" as NSString
+    private func drawMediaBadge(_ label: String, in card: CGRect) {
+        let text = label as NSString
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedSystemFont(ofSize: 8, weight: .bold),
             .foregroundColor: NSColor.white.withAlphaComponent(0.95),
@@ -969,32 +996,44 @@ final class ThumbView: NSView, NSDraggingSource {
                            y: card.minY + 5,
                            width: size.width + 8,
                            height: size.height + 4)
-        NSColor.black.withAlphaComponent(0.55).setFill()
+        NSColor.black.withAlphaComponent(0.62).setFill()
         NSBezierPath(roundedRect: plate, xRadius: 3, yRadius: 3).fill()
         text.draw(at: NSPoint(x: plate.minX + 4, y: plate.minY + 2), withAttributes: attributes)
     }
 
-    /// Time the shot was taken, in type small enough to read as a caption and
-    /// not as a label competing with the picture.
+    private func drawCopiedOverlay(in photo: CGRect) {
+        let text = "已复制" as NSString
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let size = text.size(withAttributes: attrs)
+        let plate = CGRect(x: photo.midX - size.width / 2 - 8,
+                           y: photo.midY - size.height / 2 - 4,
+                           width: size.width + 16,
+                           height: size.height + 8)
+        NSColor(calibratedRed: 0.14, green: 0.68, blue: 0.36, alpha: 0.92).setFill()
+        NSBezierPath(roundedRect: plate, xRadius: plate.height / 2, yRadius: plate.height / 2).fill()
+        text.draw(at: NSPoint(x: plate.minX + 8, y: plate.minY + 4), withAttributes: attrs)
+    }
+
+    /// Timestamp sits cleanly below the paper frame in the reserved stamp strip.
     private func drawStamp(below card: CGRect) {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.92)
+            .foregroundColor: NSColor.white.withAlphaComponent(0.94)
         ]
-        // Today's shots only need a time; older ones need the date too.
         let formatter = Calendar.current.isDateInToday(item.created) ? Self.timeOnly : Self.withDate
         let text = formatter.string(from: item.created) as NSString
         let size = text.size(withAttributes: attributes)
-        let centreY = card.maxY - ShelfMetrics.stampHeight / 2
-        // A small plate behind the type: a wallpaper can be any colour, and a
-        // 9pt line on its own disappears against a light one.
-        let plate = CGRect(x: card.midX - size.width / 2 - 5,
+        let centreY = card.maxY + ShelfMetrics.stampHeight / 2 + 1
+        let plate = CGRect(x: card.midX - size.width / 2 - 6,
                            y: centreY - size.height / 2 - 1.5,
-                           width: size.width + 10,
+                           width: size.width + 12,
                            height: size.height + 3)
-        NSColor.black.withAlphaComponent(0.42).setFill()
+        NSColor.black.withAlphaComponent(0.55).setFill()
         NSBezierPath(roundedRect: plate, xRadius: plate.height / 2, yRadius: plate.height / 2).fill()
-        text.draw(at: NSPoint(x: plate.minX + 5, y: plate.minY + 1.5), withAttributes: attributes)
+        text.draw(at: NSPoint(x: plate.minX + 6, y: plate.minY + 1.5), withAttributes: attributes)
     }
 
     private static let timeOnly: DateFormatter = {
@@ -1018,11 +1057,9 @@ final class ThumbView: NSView, NSDraggingSource {
         toggledOnDown = false
         cancelPreview()
         if event.modifierFlags.contains(.command) {
-            // ⌘-click picks and unpicks; it must not also copy on mouse-up.
             toggledOnDown = true
             strip?.toggleSelection(self)
         } else if let strip, !strip.selection.isEmpty, !strip.selection.contains(item.url) {
-            // A plain press on something that is not in the pick starts over.
             strip.clearSelection()
         }
     }
@@ -1035,24 +1072,18 @@ final class ThumbView: NSView, NSDraggingSource {
         } else {
             onCopy?()
             nudge(3)
+            flashCopied()
         }
-        // A plain click acts on one shot; it also finishes the pick so the
-        // blue frames do not stay on afterwards.
         if hadSelection { strip?.clearSelection() }
     }
 
     override func mouseDragged(with event: NSEvent) {
         dragged = true
+        Shelf.shared.isDragging = true
         cancelPreview()
-        // Plain drag hands the file to whoever accepts it (chat, Finder,
-        // mail). Holding ⌥ asks Peg to pin the shot where you let go instead —
-        // the drop target cannot make that distinction for us, because Finder
-        // accepts file URLs and would copy the file before we ever heard about
-        // it.
         pinsOnDrop = event.modifierFlags.contains(.option)
         dragStartScreen = window?.convertPoint(toScreen: event.locationInWindow) ?? .zero
 
-        // A picked card brings the whole pick; an unpicked one brings itself.
         let shots = strip?.dragItems(for: self) ?? [item]
         dragURLs = shots.map(\.url)
         let draggingItems = shots.enumerated().map { index, shot -> NSDraggingItem in
@@ -1060,17 +1091,14 @@ final class ThumbView: NSView, NSDraggingSource {
                 ? PinDragItem(url: shot.url)
                 : (shot.url as NSURL)
             let draggingItem = NSDraggingItem(pasteboardWriter: writer)
-            // Fan the picked cards out a little so the drag reads as several.
             let offset = CGFloat(min(index, 5)) * 6
-            draggingItem.setDraggingFrame(bounds.offsetBy(dx: offset, dy: offset),
+            let dragRect = bounds.insetBy(dx: ShelfMetrics.shadowMargin, dy: ShelfMetrics.shadowMargin)
+            draggingItem.setDraggingFrame(dragRect.offsetBy(dx: offset, dy: offset),
                                           contents: shot.thumb)
             return draggingItem
         }
         let session = beginDraggingSession(with: draggingItems, event: event, source: self)
         if pinsOnDrop {
-            // Nobody accepts the private type, and the default behaviour for a
-            // drag that ends "unaccepted" is to fly the thumbnail back to the
-            // shelf. The pin appearing is the result, so drop that animation.
             session.animatesToStartingPositionsOnCancelOrFail = false
         }
     }
@@ -1083,21 +1111,16 @@ final class ThumbView: NSView, NSDraggingSource {
     func draggingSession(_ session: NSDraggingSession,
                          endedAt screenPoint: NSPoint,
                          operation: NSDragOperation) {
-        // The drag session swallows the mouse-up, so `mouseUp` never runs and
-        // `dragged` would stay set, silently keeping this sheet's hover preview
-        // off until it is clicked again. Only `mouseDown` clears it otherwise.
         dragged = false
+        Shelf.shared.isDragging = false
         if pinsOnDrop {
             pinsOnDrop = false
-            // Esc lands here with an empty operation and the pointer barely
-            // moved; that is a cancelled drag, not a request to pin.
             let cancelled = operation.isEmpty
                 && hypot(screenPoint.x - dragStartScreen.x,
                          screenPoint.y - dragStartScreen.y) < 12
             if !cancelled {
                 let urls = dragURLs.isEmpty ? [item.url] : dragURLs
                 for (index, url) in urls.enumerated() {
-                    // Cascade the pins so a multi-shot drop is not one pile.
                     let offset = CGFloat(index) * 14
                     PinController.shared.pinFile(at: url,
                                                  centeredAt: CGPoint(x: screenPoint.x + offset,
@@ -1106,8 +1129,6 @@ final class ThumbView: NSView, NSDraggingSource {
                 strip?.clearSelection()
             }
         } else if !operation.isEmpty {
-            // The files went somewhere; the bundle no longer needs to stay
-            // picked. A cancelled drop keeps the pick so it can be retried.
             strip?.clearSelection()
         }
         dragURLs.removeAll()
@@ -1115,10 +1136,21 @@ final class ThumbView: NSView, NSDraggingSource {
 
     override func rightMouseDown(with event: NSEvent) {
         cancelPreview()
+        Shelf.shared.isContextMenuOpen = true
+        defer { Shelf.shared.isContextMenuOpen = false }
         let menu = NSMenu()
-        menu.addItem(ClosureMenuItem(title: "复制") { [weak self] in self?.onCopy?() })
-        menu.addItem(ClosureMenuItem(title: "贴到屏幕上") { [weak self] in self?.onPin?() })
-        menu.addItem(ClosureMenuItem(title: "用「预览」打开") { [weak self] in self?.onOpen?() })
+        menu.addItem(ClosureMenuItem(title: "复制") { [weak self] in
+            self?.onCopy?()
+            self?.flashCopied()
+        })
+        if !GIFFile.isVideo(item.url) {
+            if !GIFFile.isAnimated(item.url) {
+                menu.addItem(ClosureMenuItem(title: "标注…") { [weak self] in self?.onEdit?() })
+            }
+            menu.addItem(ClosureMenuItem(title: "识别文字 (OCR)") { [weak self] in self?.onOCR?() })
+            menu.addItem(ClosureMenuItem(title: "贴到屏幕上") { [weak self] in self?.onPin?() })
+        }
+        menu.addItem(ClosureMenuItem(title: "打开") { [weak self] in self?.onOpen?() })
         menu.addItem(ClosureMenuItem(title: "保存到桌面") { [weak self] in self?.onSaveToDesktop?() })
         menu.addItem(ClosureMenuItem(title: "在访达中显示") { [weak self] in self?.onReveal?() })
         menu.addItem(.separator())

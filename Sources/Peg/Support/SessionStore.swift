@@ -1,4 +1,6 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 /// Keeps the frozen frame of recent captures so a snip can be reopened later:
 /// the whole screen as it looked, plus the selection and the marks, so a region
@@ -16,6 +18,8 @@ enum SessionStore {
         var points: [[Double]]
         var text: String
         var fontSize: Double
+        var number: Int?
+        var textWidth: Double?
     }
 
     struct Meta: Codable {
@@ -32,22 +36,49 @@ enum SessionStore {
         var date: Date { meta.createdAt }
     }
 
+    private static let ioQueue = DispatchQueue(label: "com.zhangshuohua.peg.sessions", qos: .utility)
+
     static var folder: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("Peg/sessions", isDirectory: true)
     }
 
-    private static var stamp: ISO8601DateFormatter {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }
-
     // MARK: - Writing
+
+    /// Encodes and writes the session off the main thread so finishing a snip
+    /// dismisses the overlay instantaneously.
+    static func saveAsync(frame: CGImage, displayID: CGDirectDisplayID,
+                          selection: CGRect, shapes: [AnnotationShape]) {
+        let encodedShapes = shapes.map { shape -> Shape in
+            let rgb = shape.color.usingColorSpace(.sRGB) ?? .systemRed
+            return Shape(tool: shape.tool.rawValue,
+                         red: rgb.redComponent, green: rgb.greenComponent, blue: rgb.blueComponent,
+                         lineWidth: shape.lineWidth,
+                         start: [shape.start.x, shape.start.y],
+                         end: [shape.end.x, shape.end.y],
+                         points: shape.points.map { [$0.x, $0.y] },
+                         text: shape.text,
+                         fontSize: shape.fontSize,
+                         number: shape.number,
+                         textWidth: shape.textWidth > 0 ? shape.textWidth : nil)
+        }
+        let limit = Prefs.sessionLimit
+        let targetFolder = folder
+        ioQueue.async {
+            writeSync(frame: frame, displayID: displayID, selection: selection,
+                      shapes: encodedShapes, folder: targetFolder, limit: limit)
+        }
+    }
 
     static func save(frame: CGImage, displayID: CGDirectDisplayID,
                      selection: CGRect, shapes: [AnnotationShape]) {
+        saveAsync(frame: frame, displayID: displayID, selection: selection, shapes: shapes)
+    }
+
+    private static func writeSync(frame: CGImage, displayID: CGDirectDisplayID,
+                                  selection: CGRect, shapes: [Shape],
+                                  folder: URL, limit: Int) {
         let manager = FileManager.default
         try? manager.createDirectory(at: folder, withIntermediateDirectories: true)
 
@@ -57,26 +88,23 @@ enum SessionStore {
         let meta = Meta(createdAt: now,
                         displayID: displayID,
                         selection: [selection.minX, selection.minY, selection.width, selection.height],
-                        shapes: shapes.map { shape in
-                            let rgb = shape.color.usingColorSpace(.sRGB) ?? .systemRed
-                            return Shape(tool: shape.tool.rawValue,
-                                         red: rgb.redComponent, green: rgb.greenComponent, blue: rgb.blueComponent,
-                                         lineWidth: shape.lineWidth,
-                                         start: [shape.start.x, shape.start.y],
-                                         end: [shape.end.x, shape.end.y],
-                                         points: shape.points.map { [$0.x, $0.y] },
-                                         text: shape.text,
-                                         fontSize: shape.fontSize)
-                        })
+                        shapes: shapes)
 
-        guard let data = try? JSONEncoder().encode(meta) else { return }
-        try? data.write(to: base.appendingPathExtension("json"))
+        let jpgURL = base.appendingPathExtension("jpg")
+        guard let destination = CGImageDestinationCreateWithURL(jpgURL as CFURL,
+                                                                UTType.jpeg.identifier as CFString,
+                                                                1, nil) else { return }
+        let props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
+        CGImageDestinationAddImage(destination, frame, props as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return }
 
-        let bitmap = NSBitmapImageRep(cgImage: frame)
-        guard let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.9]) else { return }
-        try? jpeg.write(to: base.appendingPathExtension("jpg"))
+        guard let data = try? JSONEncoder().encode(meta) else {
+            try? manager.removeItem(at: jpgURL)
+            return
+        }
+        try? data.write(to: base.appendingPathExtension("json"), options: .atomic)
 
-        prune()
+        pruneSync(folder: folder, limit: limit)
         DebugLog.log("session saved \(name) shapes=\(shapes.count)")
     }
 
@@ -97,23 +125,43 @@ enum SessionStore {
     }
 
     static func load(_ entry: Entry) -> (CGImage, Meta)? {
-        guard let data = try? Data(contentsOf: entry.frameURL),
-              let image = NSImage(data: data),
-              let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        guard let source = CGImageSourceCreateWithURL(entry.frameURL as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { return nil }
         return (cg, entry.meta)
     }
 
-    /// Fixed count, oldest first out — no time-based expiry.
+    /// Fixed count, oldest first out — avoids parsing every JSON file on disk.
     static func prune() {
-        let all = entries()
+        let targetFolder = folder
         let limit = Prefs.sessionLimit
-        guard all.count > limit else { return }
-        for old in all.dropFirst(limit) {
-            try? FileManager.default.removeItem(at: old.base.appendingPathExtension("json"))
-            try? FileManager.default.removeItem(at: old.frameURL)
+        ioQueue.async {
+            pruneSync(folder: targetFolder, limit: limit)
         }
-        DebugLog.log("session prune kept \(limit) of \(all.count)")
+    }
+
+    private static func pruneSync(folder: URL, limit: Int) {
+        let manager = FileManager.default
+        guard let urls = try? manager.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]) else { return }
+
+        let jsons = urls.filter { $0.pathExtension == "json" }
+        guard jsons.count > limit else { return }
+
+        let sorted = jsons.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if da != db { return da > db }
+            return a.lastPathComponent > b.lastPathComponent
+        }
+        for old in sorted.dropFirst(limit) {
+            let base = old.deletingPathExtension()
+            try? manager.removeItem(at: old)
+            try? manager.removeItem(at: base.appendingPathExtension("jpg"))
+        }
+        DebugLog.log("session prune kept \(limit) of \(sorted.count)")
     }
 
     static func shape(from stored: Shape) -> AnnotationShape {
@@ -126,6 +174,10 @@ enum SessionStore {
         shape.points = stored.points.map { CGPoint(x: $0.first ?? 0, y: $0.last ?? 0) }
         shape.text = stored.text
         shape.fontSize = stored.fontSize
+        shape.number = stored.number ?? 1
+        if let tw = stored.textWidth, tw > 0 {
+            shape.textWidth = tw
+        }
         return shape
     }
 }

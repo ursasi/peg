@@ -83,9 +83,35 @@ final class HotKeyCenter {
     static let shared = HotKeyCenter()
 
     private var hotKeys: [HotKey] = []
+    private var lastHandlers: [ShortcutAction: () -> Void] = [:]
+    private var suspendDepth = 0
     private(set) var failed: [ShortcutAction] = []
 
     func apply(handlers: [ShortcutAction: () -> Void]) {
+        lastHandlers = handlers
+        guard suspendDepth == 0 else { return }
+        register(handlers: handlers)
+    }
+
+    /// Temporarily unregisters global hot keys (e.g. while recording a new
+    /// shortcut in settings so pressing an existing combination doesn't fire).
+    func suspend() {
+        suspendDepth += 1
+        if suspendDepth == 1 {
+            hotKeys.forEach { $0.unregister() }
+            hotKeys.removeAll()
+        }
+    }
+
+    func resume() {
+        guard suspendDepth > 0 else { return }
+        suspendDepth -= 1
+        if suspendDepth == 0, !lastHandlers.isEmpty {
+            register(handlers: lastHandlers)
+        }
+    }
+
+    private func register(handlers: [ShortcutAction: () -> Void]) {
         hotKeys.forEach { $0.unregister() }
         hotKeys.removeAll()
         failed.removeAll()

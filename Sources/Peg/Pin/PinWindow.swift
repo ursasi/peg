@@ -2,19 +2,27 @@ import AppKit
 import CoreGraphics
 import ImageIO
 
-/// Screenshots that stay on screen. Drag to move, scroll to zoom, right click
-/// for the rest. Kept above normal windows and visible on every Space.
+/// Screenshots that stay on screen. Drag to move, scroll to zoom, ⌘+scroll for
+/// opacity, double-click or Esc to close, right-click for OCR/annotate/click-through.
 @MainActor
 final class PinController {
     static let shared = PinController()
     private var pins: [PinWindow] = []
     private var textPins: [PinTextWindow] = []
     private var cascade = 0
-    private var historyCursor = 0
-    private var lastHistoryPin = Date.distantPast
     private var scrollMonitor: Any?
     private var lastZoom: ((CGFloat) -> Void)?
     private var lastZoomTime = Date.distantPast
+
+    var hasPins: Bool { !pins.isEmpty || !textPins.isEmpty }
+    var hasClickThroughPins: Bool {
+        pins.contains(where: \.isClickThrough) || textPins.contains(where: \.isClickThrough)
+    }
+
+    func disableAllClickThrough() {
+        for pin in pins where pin.isClickThrough { pin.isClickThrough = false }
+        for pin in textPins where pin.isClickThrough { pin.isClickThrough = false }
+    }
 
     func pin(_ image: CGImage, at rect: CGRect) {
         let window = PinWindow(image: image, frame: rect)
@@ -26,39 +34,31 @@ final class PinController {
         window.orderFrontRegardless()
     }
 
-    /// Everything Peg copies is on the clipboard, so one command covers it:
-    /// an image pins as a picture, text pins as a text card, and when the
-    /// clipboard holds neither we walk back through the shots on disk.
     @discardableResult
     func pinFromPasteboard() -> Bool {
-        // One walk: recent copies first, then the shots on disk that were never
-        // copied. Pressing twice must not stack the same picture.
         guard let item = PinWalk.shared.next() else { return false }
+        let targetScreen = Displays.underMouse() ?? NSScreen.main
         switch item {
         case .image(let data):
-            guard let image = NSImage(data: data) else { return false }
-            var rect = CGRect(origin: .zero, size: image.size)
-            guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
             else { return false }
-            pinCentered(cgImage, on: NSScreen.main)
+            pinCentered(cgImage, on: targetScreen)
         case .text(let text):
-            pinText(text)
+            pinText(text, on: targetScreen)
         case .file(let url):
-            pinFile(at: url)
+            pinFile(at: url, on: targetScreen)
         }
         return true
     }
 
-    /// A new capture starts the walk over from the newest.
     func resetHistoryCursor() {
-        historyCursor = 0
-        lastHistoryPin = .distantPast
         PinWalk.shared.reset()
     }
 
-    func pinText(_ text: String) {
-        let screen = NSScreen.main
-        let visible = (screen?.visibleFrame) ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
+    func pinText(_ text: String, on screen: NSScreen? = nil) {
+        let target = screen ?? Displays.underMouse() ?? NSScreen.main
+        let visible = target?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1200, height: 800)
         let window = PinTextWindow(text: text)
         let size = window.documentSize
         let step = CGFloat(cascade % 6) * 22
@@ -68,7 +68,6 @@ final class PinController {
         window.setFrameOrigin(origin)
         window.onClose = { [weak self, weak window] in
             guard let self, let window else { return }
-            self.pins.removeAll { $0 === window }
             self.textPins.removeAll { $0 === window }
         }
         textPins.append(window)
@@ -82,14 +81,11 @@ final class PinController {
         return trimmed.isEmpty ? nil : text
     }
 
-    /// Pin a file (used by the clothesline), at natural size, centred.
-    func pinFile(at url: URL) {
+    func pinFile(at url: URL, on screen: NSScreen? = nil) {
         guard let image = imageFromFile(url) else { return }
-        pinCentered(image, on: NSScreen.main)
+        pinCentered(image, on: screen ?? Displays.underMouse() ?? NSScreen.main)
     }
 
-    /// Pin a file so its centre lands on a screen point, which is where the
-    /// pointer was when the drag ended.
     func pinFile(at url: URL, centeredAt point: CGPoint) {
         guard let image = imageFromFile(url),
               let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main
@@ -114,16 +110,15 @@ final class PinController {
     }
 
     func pinCentered(_ image: CGImage, on screen: NSScreen?) {
-        guard let visible = (screen ?? NSScreen.main)?.visibleFrame else { return }
-        let scale = (screen ?? NSScreen.main)?.backingScaleFactor ?? 2
+        let target = screen ?? Displays.underMouse() ?? NSScreen.main
+        guard let visible = target?.visibleFrame else { return }
+        let scale = target?.backingScaleFactor ?? 2
         var size = NSSize(width: CGFloat(image.width) / scale,
                           height: CGFloat(image.height) / scale)
-        // Never open a pin larger than the screen.
         let limit = NSSize(width: visible.width * 0.85, height: visible.height * 0.85)
         let factor = min(1, min(limit.width / max(1, size.width), limit.height / max(1, size.height)))
         size.width *= factor
         size.height *= factor
-        // Cascade so a second and third pin do not hide the one before it.
         let step = CGFloat(cascade % 6) * 22
         cascade += 1
         let rect = CGRect(x: visible.midX - size.width / 2 + step,
@@ -135,13 +130,17 @@ final class PinController {
 
     static func imageFromPasteboard() -> CGImage? {
         let pasteboard = NSPasteboard.general
+        if let data = pasteboard.data(forType: .png),
+           let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return cg
+        }
         if let image = NSImage(pasteboard: pasteboard) {
             var rect = CGRect(origin: .zero, size: image.size)
             if let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
                 return cgImage
             }
         }
-        // Fall back to a file copied in Finder.
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self],
                                              options: [.urlReadingFileURLsOnly: true]) as? [URL],
            let url = urls.first,
@@ -159,15 +158,15 @@ final class PinController {
         cascade = 0
     }
 
-    /// Scrolling keeps zooming for a moment after the pointer slides off the
-    /// picture, which is what a trackpad gesture feels like it should do: the
-    /// window grows under the cursor and the cursor ends up outside it.
     func scrollMonitorInstalled() {
         guard scrollMonitor == nil else { return }
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self else { return event }
+            // Never hijack scrolls aimed at Settings, History, Shelf, or Editor.
+            if let win = event.window, !(win is PinWindow), !(win is PinTextWindow) {
+                return event
+            }
             let point = NSEvent.mouseLocation
-            // Let the window itself handle the event when the pointer is on it.
             guard !self.pointerInsidePin(point) else { return event }
             guard Date().timeIntervalSince(self.lastZoomTime) < 0.7 else { return event }
             self.lastZoomTime = Date()
@@ -177,12 +176,10 @@ final class PinController {
     }
 
     private func pointerInsidePin(_ point: CGPoint) -> Bool {
-        if pins.contains(where: { $0.frame.contains(point) }) { return true }
-        return textPins.contains(where: { $0.frame.contains(point) })
+        if pins.contains(where: { !$0.ignoresMouseEvents && $0.frame.contains(point) }) { return true }
+        return textPins.contains(where: { !$0.ignoresMouseEvents && $0.frame.contains(point) })
     }
 
-    /// Called by every pin after a scroll, so the monitor knows who to keep
-    /// feeding when the pointer leaves.
     func noteZoom(_ target: @escaping (CGFloat) -> Void) {
         lastZoom = target
         lastZoomTime = Date()
@@ -190,17 +187,31 @@ final class PinController {
 }
 
 final class PinWindow: NSPanel {
-    /// Room around the picture for the drop shadow and the corner outline.
     static let padding: CGFloat = 24
-    /// The paper mat between the picture and its shadow.
     static let mat: CGFloat = 4
 
     var onClose: (() -> Void)?
-    private var pixelSize: NSSize
+    private let image: CGImage
+    private let baseContentSize: NSSize
     private var scale: CGFloat = 1
+    private var currentOpacity: CGFloat = 1.0
+    private let pinView: PinImageView
+
+    var isClickThrough: Bool {
+        get { ignoresMouseEvents }
+        set {
+            ignoresMouseEvents = newValue
+            if newValue, currentOpacity > 0.85 {
+                setOpacity(0.75, showBadge: false)
+            }
+        }
+    }
 
     init(image: CGImage, frame: CGRect) {
-        pixelSize = NSSize(width: image.width, height: image.height)
+        self.image = image
+        self.baseContentSize = frame.size
+        let view = PinImageView(image: image)
+        self.pinView = view
         super.init(contentRect: frame.insetBy(dx: -Self.padding, dy: -Self.padding),
                    styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered,
@@ -210,24 +221,30 @@ final class PinWindow: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         backgroundColor = .clear
         isOpaque = false
-        // Our own shadow is drawn inside the view: the window shadow alone is
-        // too soft to separate a white screenshot from a white background.
         hasShadow = false
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
 
-        let view = PinImageView(image: image)
         view.wantsLayer = true
         view.onZoom = { [weak self] delta in
             guard let self else { return }
             PinController.shared.noteZoom { [weak self] in self?.zoom(by: $0) }
             self.zoom(by: delta)
         }
-        view.onCopy = { Clip.copy(image) }
-        view.onCloseWindow = { [weak self] in self?.close() }
-        view.onSave = {
-            if let url = Storage.save(image) { Shelf.shared.insert(url) }
+        view.onOpacityDelta = { [weak self] delta in self?.adjustOpacity(by: delta) }
+        view.onSetOpacity = { [weak self] value in self?.setOpacity(value, showBadge: true) }
+        view.onToggleClickThrough = { [weak self] in
+            guard let self else { return }
+            self.isClickThrough.toggle()
+            if self.isClickThrough {
+                HUDToast.shared.show("已开启鼠标穿透（可在菜单栏取消）", duration: 2.2)
+            }
         }
+        view.onCopy = { [weak self] in self?.copyImage() }
+        view.onOCR = { [weak self] in self?.runOCR() }
+        view.onAnnotate = { [weak self] in self?.annotate() }
+        view.onSave = { [weak self] in self?.saveImage() }
+        view.onCloseWindow = { [weak self] in self?.close() }
         view.onDoubleClick = { [weak self] in self?.close() }
         contentView = view
     }
@@ -241,37 +258,117 @@ final class PinWindow: NSPanel {
     }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { // esc
+        if event.keyCode == 53 { // Esc
             close()
             return
+        }
+        if event.modifierFlags.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c": copyImage(); return
+            case "s": saveImage(); return
+            default: break
+            }
         }
         super.keyDown(with: event)
     }
 
+    private func copyImage() {
+        let img = image
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let data = Clip.pngData(from: img) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    Clip.copy(pngData: data)
+                    HUDToast.shared.show("已复制贴图")
+                }
+            }
+        }
+    }
+
+    private func saveImage() {
+        let img = image
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let url = Storage.save(img) else { return }
+            let thumb = Thumbnailer.make(from: img, maxPixel: 560, cacheFor: url)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    Shelf.shared.insert(url, thumb: thumb)
+                    HUDToast.shared.show("已保存到 Peg 文件夹")
+                }
+            }
+        }
+    }
+
+    private func runOCR() {
+        let img = image
+        let scr = screen ?? Displays.underMouse()
+        Task { @MainActor in
+            do {
+                let text = try await TextOCR.recognize(img)
+                Clip.copy(text)
+                HUDToast.shared.show("已识别并复制 \(text.count) 字", on: scr)
+            } catch {
+                HUDToast.shared.show("未识别到文字", on: scr)
+            }
+        }
+    }
+
+    private func annotate() {
+        let img = image
+        let scr = screen ?? Displays.underMouse()
+        close()
+        AnnotationEditor.shared.present(image: img, on: scr)
+    }
+
+    private func adjustOpacity(by delta: CGFloat) {
+        guard delta != 0 else { return }
+        let step: CGFloat = delta > 0 ? 0.06 : -0.06
+        setOpacity(min(1.0, max(0.20, currentOpacity + step)), showBadge: true)
+    }
+
+    func setOpacity(_ value: CGFloat, showBadge: Bool) {
+        currentOpacity = min(1.0, max(0.20, value))
+        alphaValue = currentOpacity
+        if showBadge {
+            pinView.flashBadge("\(Int((currentOpacity * 100).rounded()))%")
+        }
+    }
+
+    /// Scales ONLY the content image dimensions (not the 24pt shadow padding),
+    /// so small pins never collapse to zero when zoomed down.
     private func zoom(by delta: CGFloat) {
         guard delta != 0 else { return }
         let step: CGFloat = delta > 0 ? 1.08 : 0.92
         let next = min(max(scale * step, 0.2), 6)
         guard next != scale else { return }
-        let ratio = next / scale
         scale = next
 
-        var frame = self.frame
+        let newContentW = max(32, (baseContentSize.width * scale).rounded())
+        let newContentH = max(32, (baseContentSize.height * scale).rounded())
+        let newW = newContentW + Self.padding * 2
+        let newH = newContentH + Self.padding * 2
+
         let centre = CGPoint(x: frame.midX, y: frame.midY)
-        frame.size.width *= ratio
-        frame.size.height *= ratio
-        frame.origin = CGPoint(x: centre.x - frame.width / 2, y: centre.y - frame.height / 2)
-        setFrame(frame, display: true)
+        let nextFrame = NSRect(x: centre.x - newW / 2, y: centre.y - newH / 2, width: newW, height: newH)
+        setFrame(nextFrame, display: true)
     }
 }
 
 final class PinImageView: NSView {
     private let image: CGImage
     var onZoom: ((CGFloat) -> Void)?
+    var onOpacityDelta: ((CGFloat) -> Void)?
+    var onSetOpacity: ((CGFloat) -> Void)?
+    var onToggleClickThrough: (() -> Void)?
     var onCopy: (() -> Void)?
+    var onOCR: (() -> Void)?
+    var onAnnotate: (() -> Void)?
     var onSave: (() -> Void)?
     var onCloseWindow: (() -> Void)?
     var onDoubleClick: (() -> Void)?
+
+    private var badgeText: String?
+    private var badgeWork: DispatchWorkItem?
 
     init(image: CGImage) {
         self.image = image
@@ -283,11 +380,21 @@ final class PinImageView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-
-    /// A pin is often not the key window when the pointer reaches it. Without
-    /// this the first click only makes the window key and the drag is lost —
-    /// which felt like "click once, then you can move it".
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func flashBadge(_ text: String) {
+        badgeText = text
+        badgeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.badgeText = nil
+                self?.needsDisplay = true
+            }
+        }
+        badgeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
+        needsDisplay = true
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let content = bounds.insetBy(dx: PinWindow.padding, dy: PinWindow.padding)
@@ -296,9 +403,6 @@ final class PinImageView: NSView {
         let mat = content.insetBy(dx: -PinWindow.mat, dy: -PinWindow.mat)
         let matRadius = radius + PinWindow.mat
 
-        // A paper mat behind the picture, then a real shadow under it. A bare
-        // hairline was too easy to mistake for the desktop when the shot and
-        // the wallpaper were both light.
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.55)
         shadow.shadowBlurRadius = 18
@@ -308,14 +412,16 @@ final class PinImageView: NSView {
         NSBezierPath(roundedRect: mat, xRadius: matRadius, yRadius: matRadius).fill()
         NSShadow().set()
 
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: content, xRadius: radius, yRadius: radius).addClip()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)).draw(in: content)
-        NSGraphicsContext.restoreGraphicsState()
+        if let cg = NSGraphicsContext.current?.cgContext {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(roundedRect: content, xRadius: radius, yRadius: radius).addClip()
+            cg.interpolationQuality = .high
+            cg.translateBy(x: 0, y: content.minY + content.maxY)
+            cg.scaleBy(x: 1, y: -1)
+            cg.draw(image, in: content)
+            NSGraphicsContext.restoreGraphicsState()
+        }
 
-        // A dark rim on the picture separates a white screenshot from its own
-        // white mat; the mat's darker edge separates the pin from a light page.
         let pictureEdge = NSBezierPath(roundedRect: content.insetBy(dx: 0.5, dy: 0.5),
                                        xRadius: radius, yRadius: radius)
         pictureEdge.lineWidth = 1
@@ -327,11 +433,24 @@ final class PinImageView: NSView {
         outer.lineWidth = 1.2
         NSColor.black.withAlphaComponent(0.38).setStroke()
         outer.stroke()
+
+        if let badgeText {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            let size = (badgeText as NSString).size(withAttributes: attrs)
+            let plate = CGRect(x: content.maxX - size.width - 20,
+                               y: content.minY + 8,
+                               width: size.width + 14,
+                               height: size.height + 6)
+            NSColor.black.withAlphaComponent(0.75).setFill()
+            NSBezierPath(roundedRect: plate, xRadius: plate.height / 2, yRadius: plate.height / 2).fill()
+            (badgeText as NSString).draw(at: NSPoint(x: plate.minX + 7, y: plate.minY + 3), withAttributes: attrs)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Clicking a pin that sits behind another one should raise it and move
-        // it in the same gesture, instead of needing a first click to select it.
         window?.orderFrontRegardless()
         window?.makeKey()
         if event.clickCount == 2 {
@@ -341,8 +460,6 @@ final class PinImageView: NSView {
         window?.performDrag(with: event)
     }
 
-    /// The shadow margin must not swallow a click that visibly belongs to the
-    /// pin behind it; the mat itself is part of the pin.
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         let inset = PinWindow.padding - PinWindow.mat
@@ -353,22 +470,35 @@ final class PinImageView: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            onOpacityDelta?(event.scrollingDeltaY)
+            return
+        }
         onZoom?(event.scrollingDeltaY)
     }
 
     override func rightMouseDown(with event: NSEvent) {
         window?.orderFrontRegardless()
         let menu = NSMenu()
-        menu.addItem(menuItem("复制") { [weak self] in self?.onCopy?() })
-        menu.addItem(menuItem("保存到 Peg 文件夹") { [weak self] in self?.onSave?() })
-        menu.addItem(.separator())
-        menu.addItem(menuItem("关闭") { [weak self] in self?.onCloseWindow?() })
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
-    }
+        menu.addItem(ClosureMenuItem(title: "复制 (⌘C)") { [weak self] in self?.onCopy?() })
+        menu.addItem(ClosureMenuItem(title: "识别文字 (OCR)") { [weak self] in self?.onOCR?() })
+        menu.addItem(ClosureMenuItem(title: "标注…") { [weak self] in self?.onAnnotate?() })
+        menu.addItem(ClosureMenuItem(title: "保存到 Peg 文件夹 (⌘S)") { [weak self] in self?.onSave?() })
 
-    private func menuItem(_ title: String, _ action: @escaping () -> Void) -> NSMenuItem {
-        let item = ClosureMenuItem(title: title, action: action)
-        return item
+        let opacityItem = NSMenuItem(title: "透明度 (⌘+滚轮)", action: nil, keyEquivalent: "")
+        let opacityMenu = NSMenu()
+        for pct in [100, 80, 60, 40] {
+            opacityMenu.addItem(ClosureMenuItem(title: "\(pct)%") { [weak self] in
+                self?.onSetOpacity?(CGFloat(pct) / 100.0)
+            })
+        }
+        opacityItem.submenu = opacityMenu
+        menu.addItem(opacityItem)
+
+        menu.addItem(ClosureMenuItem(title: "开启鼠标穿透") { [weak self] in self?.onToggleClickThrough?() })
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(title: "关闭") { [weak self] in self?.onCloseWindow?() })
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 }
 
@@ -387,9 +517,6 @@ final class ClosureMenuItem: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
-/// Pasteboard type for "pin this where I let go". Nothing but Peg understands
-/// it, which is the point: Finder and chat apps decline the drop, so the
-/// dragging session ends without copying a file and Peg places the pin itself.
 final class PinDragItem: NSObject, NSPasteboardWriting {
     static let type = NSPasteboard.PasteboardType("com.zhangshuohua.peg.pin")
     let url: URL

@@ -1,15 +1,29 @@
 import AppKit
+import AVFoundation
 import ImageIO
 import UniformTypeIdentifiers
 
 enum Clip {
+    /// Fast PNG encoding via ImageIO that preserves Display P3 / ICC profiles.
+    static func pngData(from image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data as CFMutableData,
+                                                                 UTType.png.identifier as CFString,
+                                                                 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
+    }
+
     static func copy(_ image: CGImage) {
-        let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else { return }
+        guard let data = pngData(from: image) else { return }
+        copy(pngData: data)
+    }
+
+    static func copy(pngData: Data) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
-        pasteboard.setData(data, forType: .png)
-        pasteboard.setString("", forType: .string) // keep text tools from pasting stale text
+        pasteboard.setData(pngData, forType: .png)
     }
 
     static func copy(_ text: String) {
@@ -22,11 +36,16 @@ enum Clip {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
 
-        // A GIF copied as a picture pastes as its first frame, which is the one
-        // thing it must not do. Put the file on the clipboard instead so Finder,
-        // mail and chat all get the animation.
-        if url.pathExtension.lowercased() == "gif" {
+        let ext = url.pathExtension.lowercased()
+        // GIFs and videos must go on the pasteboard as file URLs so Finder,
+        // mail and chat get the animation/video instead of a single still frame.
+        if ext == "gif" || ext == "mp4" || ext == "mov" {
             pasteboard.writeObjects([url as NSURL])
+            return
+        }
+        // PNG files can go straight to `.png` without decoding and re-encoding.
+        if ext == "png", let data = try? Data(contentsOf: url) {
+            pasteboard.setData(data, forType: .png)
             return
         }
         if let image = NSImage(contentsOf: url) {
@@ -41,38 +60,56 @@ enum Storage {
     /// Wherever the settings window points, ~/Pictures/Peg by default.
     static var folder: URL { Prefs.ensureFolder() }
 
-    private static let stamp: DateFormatter = {
+    private static let stampLock = NSLock()
+    private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         return formatter
     }()
 
-    @discardableResult
-    static func save(_ image: CGImage) -> URL? {
-        let format = Prefs.format
-        // Rounded corners are transparent; JPEG would render them black.
-        let image = Rounded.flattenedForOpaqueFormats(image)
-        let folder = folder
-        var url = folder.appendingPathComponent("Peg \(stamp.string(from: Date())).\(format.fileExtension)")
+    static func timestampString(for date: Date = Date()) -> String {
+        stampLock.lock()
+        defer { stampLock.unlock() }
+        return stampFormatter.string(from: date)
+    }
+
+    static func uniqueURL(in folder: URL = Storage.folder, extension ext: String) -> URL {
+        let base = timestampString()
+        var url = folder.appendingPathComponent("Peg \(base).\(ext)")
         var counter = 2
         while FileManager.default.fileExists(atPath: url.path) {
-            url = folder.appendingPathComponent(
-                "Peg \(stamp.string(from: Date()))-\(counter).\(format.fileExtension)")
+            url = folder.appendingPathComponent("Peg \(base)-\(counter).\(ext)")
             counter += 1
         }
+        return url
+    }
+
+    @discardableResult
+    static func save(_ image: CGImage, preEncodedPNG: Data? = nil) -> URL? {
+        let format = Prefs.format
+        let url = uniqueURL(in: folder, extension: format.fileExtension)
+
+        if format == .png, let pngData = preEncodedPNG {
+            do {
+                try pngData.write(to: url, options: .atomic)
+                return url
+            } catch {
+                // Fall back to ImageIO write below if atomic write fails.
+            }
+        }
+
+        let output = Rounded.flattenedForOpaqueFormats(image)
         guard let destination = CGImageDestinationCreateWithURL(url as CFURL,
                                                                format.utType.identifier as CFString,
                                                                1, nil) else { return nil }
         if format == .jpeg {
-            // JPEG has no alpha; flatten onto white first so the result is not
-            // a black rectangle where the screenshot was transparent.
             let properties: [CFString: Any] = [
                 kCGImageDestinationLossyCompressionQuality: Prefs.quality
             ]
-            CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+            CGImageDestinationAddImage(destination, output, properties as CFDictionary)
         } else {
-            CGImageDestinationAddImage(destination, image, nil)
+            CGImageDestinationAddImage(destination, output, nil)
         }
         guard CGImageDestinationFinalize(destination) else { return nil }
         return url
@@ -89,7 +126,7 @@ enum Thumbnailer {
     /// kept, keyed by path, size and modification date.
     private static let cache: NSCache<NSString, NSImage> = {
         let cache = NSCache<NSString, NSImage>()
-        cache.countLimit = 160
+        cache.countLimit = 240
         return cache
     }()
 
@@ -99,15 +136,63 @@ enum Thumbnailer {
         return "\(url.path)|\(maxPixel)|\(stamp)" as NSString
     }
 
+    /// Sendable CGImage thumbnail decoder for background tasks crossing to MainActor.
+    static func makeCGImage(_ url: URL, maxPixel: Int = 560) -> CGImage? {
+        guard let ns = make(url, maxPixel: maxPixel) else { return nil }
+        return ns.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
     static func make(_ url: URL, maxPixel: Int = 560) -> NSImage? {
-        let key = key(url, maxPixel)
-        if let hit = cache.object(forKey: key) { return hit }
-        let image = decode(url, maxPixel: maxPixel)
-        if let image { cache.setObject(image, forKey: key) }
+        let cacheKey = key(url, maxPixel)
+        if let hit = cache.object(forKey: cacheKey) { return hit }
+        let ext = url.pathExtension.lowercased()
+        let image: NSImage?
+        if ext == "mp4" || ext == "mov" {
+            image = decodeVideo(url, maxPixel: maxPixel)
+        } else {
+            image = decodeImage(url, maxPixel: maxPixel)
+        }
+        if let image { cache.setObject(image, forKey: cacheKey) }
         return image
     }
 
-    private static func decode(_ url: URL, maxPixel: Int) -> NSImage? {
+    /// Generates a thumbnail directly from an in-memory CGImage without going
+    /// back to disk, and warms the URL cache if a saved URL is supplied.
+    static func make(from cgImage: CGImage, maxPixel: Int = 560, cacheFor url: URL? = nil) -> NSImage? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+
+        let result: CGImage
+        let longest = max(width, height)
+        if longest <= maxPixel {
+            result = cgImage
+        } else {
+            let scale = CGFloat(maxPixel) / CGFloat(longest)
+            let tw = max(1, Int((CGFloat(width) * scale).rounded()))
+            let th = max(1, Int((CGFloat(height) * scale).rounded()))
+            guard let ctx = CGContext(data: nil,
+                                      width: tw,
+                                      height: th,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: 0,
+                                      space: Rounded.colorSpace(for: cgImage),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: tw, height: th))
+            guard let scaled = ctx.makeImage() else { return nil }
+            result = scaled
+        }
+
+        let ns = NSImage(cgImage: result, size: NSSize(width: result.width, height: result.height))
+        if let url {
+            cache.setObject(ns, forKey: key(url, maxPixel))
+        }
+        return ns
+    }
+
+    private static func decodeImage(_ url: URL, maxPixel: Int) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -119,5 +204,16 @@ enum Thumbnailer {
             return nil
         }
         return NSImage(cgImage: thumb, size: NSSize(width: thumb.width, height: thumb.height))
+    }
+
+    private static func decodeVideo(_ url: URL, maxPixel: Int) -> NSImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+        guard let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 }

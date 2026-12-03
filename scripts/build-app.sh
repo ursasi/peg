@@ -13,14 +13,21 @@ rm -rf "$APP"
 BIN="$APP/Contents/MacOS/Peg"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
+# Prefer Apple's Swift toolchain over unrelated `swift` binaries on PATH
+# (e.g., Homebrew Python packages like ms-swift).
+SWIFT_BIN="/usr/bin/swift"
+if [ ! -x "$SWIFT_BIN" ]; then
+    SWIFT_BIN="$(xcrun -f swift 2>/dev/null || command -v swift)"
+fi
+
 COMPILED=""
-if swift build -c "$CONFIG" >/tmp/peg-swiftpm.log 2>&1; then
-    COMPILED="$(swift build -c "$CONFIG" --show-bin-path)/Peg"
+if "$SWIFT_BIN" build -c "$CONFIG" >/tmp/peg-swiftpm.log 2>&1; then
+    COMPILED="$("$SWIFT_BIN" build -c "$CONFIG" --show-bin-path)/Peg"
     echo "built with SwiftPM ($CONFIG)"
 else
     echo "SwiftPM failed, falling back to swiftc (see /tmp/peg-swiftpm.log)"
     mkdir -p build/bin
-    swiftc -O -swift-version 5 -target "$TARGET" -o build/bin/Peg \
+    xcrun swiftc -O -swift-version 5 -target "$TARGET" -o build/bin/Peg \
         $(find Sources/Peg -name '*.swift')
     COMPILED="build/bin/Peg"
 fi
@@ -50,8 +57,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key>          <string>AppIcon</string>
     <key>CFBundleIdentifier</key>        <string>com.zhangshuohua.peg</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.7.0</string>
-    <key>CFBundleVersion</key>           <string>8</string>
+    <key>CFBundleShortVersionString</key><string>0.8.0</string>
+    <key>CFBundleVersion</key>           <string>9</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>LSMinimumSystemVersion</key>    <string>14.0</string>
     <key>LSUIElement</key>               <true/>

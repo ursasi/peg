@@ -4,11 +4,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+SWIFT_BIN="/usr/bin/swift"
+if [ ! -x "$SWIFT_BIN" ]; then
+    SWIFT_BIN="$(xcrun -f swift 2>/dev/null || command -v swift)"
+fi
+
 echo "== swift build"
-swift build
+"$SWIFT_BIN" build
 
 echo "== self tests"
-PEG_SELFTEST=1 "$(swift build --show-bin-path)/Peg"
+PEG_SELFTEST=1 "$("$SWIFT_BIN" build --show-bin-path)/Peg"
 
 echo "== app bundle"
 bash scripts/build-app.sh

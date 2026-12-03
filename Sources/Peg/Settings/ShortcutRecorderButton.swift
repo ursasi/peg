@@ -1,10 +1,17 @@
 import AppKit
 
-/// A button that records the next key combination pressed. Clicking it starts
-/// listening; `onCapture` fires with the recorded shortcut, or nil if the user
-/// pressed Escape.
+/// A button that records the next key combination pressed. Only one recorder
+/// may be armed at a time, and global Carbon hot keys are suspended while
+/// listening so pressing an existing combination does not trigger a capture.
 final class ShortcutRecorderButton: NSButton {
+    @MainActor private static weak var activeRecorder: ShortcutRecorderButton?
+
     var onCapture: ((Shortcut?) -> Void)?
+    let allowsBareKey: Bool
+
+    var isConflicted = false {
+        didSet { refreshTitle() }
+    }
 
     private var isRecording = false {
         didSet { refreshTitle() }
@@ -12,8 +19,9 @@ final class ShortcutRecorderButton: NSButton {
     private var shortcut: Shortcut = Shortcut(keyCode: 0, modifiers: 0)
     private var localMonitor: Any?
 
-    init(shortcut: Shortcut) {
+    init(shortcut: Shortcut, allowsBareKey: Bool = false) {
         self.shortcut = shortcut
+        self.allowsBareKey = allowsBareKey
         super.init(frame: .zero)
         bezelStyle = .rounded
         setButtonType(.momentaryPushIn)
@@ -32,14 +40,32 @@ final class ShortcutRecorderButton: NSButton {
     }
 
     private func refreshTitle() {
-        title = isRecording ? "按下新的快捷键…" : shortcut.display
-        contentTintColor = isRecording ? .controlAccentColor : .labelColor
+        if isRecording {
+            title = "按下新的快捷键…"
+            contentTintColor = .controlAccentColor
+            toolTip = "按 Esc 取消录制"
+        } else if isConflicted {
+            title = "⚠︎ \(shortcut.display)"
+            contentTintColor = .systemRed
+            toolTip = "该快捷键与系统或其他应用冲突，请点击更换"
+        } else {
+            title = shortcut.display
+            contentTintColor = .labelColor
+            toolTip = allowsBareKey ? "点击录制快捷键（支持单键）" : "点击录制快捷键（支持组合键或 F1–F12）"
+        }
     }
 
     @objc private func beginRecording() {
-        guard !isRecording else { return }
+        guard !isRecording else {
+            stopRecording()
+            return
+        }
+        if let other = Self.activeRecorder, other !== self {
+            other.stopRecording()
+        }
+        Self.activeRecorder = self
         isRecording = true
-        // The recorder only listens while it is armed, and only for this app.
+        HotKeyCenter.shared.suspend()
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isRecording else { return event }
             self.finish(event)
@@ -49,13 +75,14 @@ final class ShortcutRecorderButton: NSButton {
 
     private func finish(_ event: NSEvent) {
         stopRecording()
-        if event.keyCode == 53 { // esc cancels
+        if event.keyCode == 53 { // Esc cancels
             onCapture?(nil)
             return
         }
         let modifiers = Shortcut.carbonModifiers(from: event.modifierFlags)
         let captured = Shortcut(keyCode: UInt32(event.keyCode), modifiers: modifiers)
-        guard captured.isUsable else {
+        let usable = allowsBareKey || captured.isUsable
+        guard usable else {
             NSSound.beep()
             onCapture?(nil)
             return
@@ -65,16 +92,18 @@ final class ShortcutRecorderButton: NSButton {
         onCapture?(captured)
     }
 
-    /// Closed window while armed: drop the monitor instead of keeping it alive.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil { stopRecording() }
     }
 
-    private func stopRecording() {
+    func stopRecording() {
+        guard isRecording else { return }
         isRecording = false
+        if Self.activeRecorder === self { Self.activeRecorder = nil }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         localMonitor = nil
+        HotKeyCenter.shared.resume()
     }
 
     deinit {

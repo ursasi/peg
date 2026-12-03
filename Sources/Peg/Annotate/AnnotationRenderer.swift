@@ -28,10 +28,14 @@ struct DrawSpace {
 /// the same marks on screen. Shapes live in image pixels; only the space
 /// differs.
 enum AnnotationRenderer {
+    /// Shared GPU-backed CIContext so blur filters do not recompile Metal
+    /// pipelines on every invocation.
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
     static func makeMosaic(_ image: CGImage, block: Int = 14) -> CGImage? {
         let smallWidth = max(1, image.width / block)
         let smallHeight = max(1, image.height / block)
-        let space = CGColorSpaceCreateDeviceRGB()
+        let space = Rounded.colorSpace(for: image)
         let info = CGImageAlphaInfo.premultipliedLast.rawValue
 
         guard let small = CGContext(data: nil, width: smallWidth, height: smallHeight,
@@ -55,15 +59,47 @@ enum AnnotationRenderer {
         filter.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
         filter.setValue(radius, forKey: kCIInputRadiusKey)
         guard let output = filter.outputImage else { return nil }
-        let context = CIContext(options: [.workingColorSpace: CGColorSpaceCreateDeviceRGB()])
-        return context.createCGImage(output, from: input.extent)
+        return ciContext.createCGImage(output, from: input.extent,
+                                       format: .RGBA8,
+                                       colorSpace: Rounded.colorSpace(for: image))
+    }
+
+    static func textAttributes(for shape: AnnotationShape, scale: CGFloat) -> [NSAttributedString.Key: Any] {
+        let fontSize = max(8, shape.fontSize * scale)
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.42)
+        shadow.shadowBlurRadius = max(1, 2 * scale)
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5 * scale)
+        return [
+            .font: font,
+            .foregroundColor: shape.color,
+            .shadow: shadow
+        ]
+    }
+
+    static func textBounds(for shape: AnnotationShape, imageSize: CGSize) -> CGRect {
+        let font = NSFont.systemFont(ofSize: max(8, shape.fontSize), weight: .semibold)
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
+        let wrapWidth = shape.textWidth > 0
+            ? shape.textWidth
+            : max(40, imageSize.width - shape.start.x - 8)
+        let measured = (shape.text as NSString).boundingRect(
+            with: CGSize(width: wrapWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attributes)
+        return CGRect(x: shape.start.x,
+                      y: shape.start.y,
+                      width: max(8, min(wrapWidth, ceil(measured.width) + 2)),
+                      height: max(shape.fontSize * 1.4, ceil(measured.height) + 2))
     }
 
     static func draw(_ shape: AnnotationShape,
                      space: DrawSpace,
                      mosaic: CGImage?,
                      blurred: CGImage?,
-                     imageSize: CGSize) {
+                     imageSize: CGSize,
+                     isPreview: Bool = false) {
         let lineWidth = max(1, shape.lineWidth * space.scale)
 
         switch shape.tool {
@@ -85,18 +121,17 @@ enum AnnotationRenderer {
             path.lineWidth = shape.tool == .marker ? max(lineWidth, 12 * space.scale) : lineWidth
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
+            let colour = shape.tool == .marker ? shape.color.withAlphaComponent(0.35) : shape.color
             if points.count == 1 {
-                // A click with no drag still leaves a dot.
+                // A click with no drag still leaves a dot with matching opacity.
                 let dot = CGRect(x: points[0].x - path.lineWidth / 2,
                                  y: points[0].y - path.lineWidth / 2,
                                  width: path.lineWidth,
                                  height: path.lineWidth)
-                shape.color.setFill()
+                colour.setFill()
                 NSBezierPath(ovalIn: dot).fill()
                 return
             }
-            // Smooth through the midpoints: the pointer samples are coarse, and
-            // joining them straight looks like a polygon instead of a stroke.
             path.move(to: points[0])
             if points.count == 2 {
                 path.line(to: points[1])
@@ -106,8 +141,6 @@ enum AnnotationRenderer {
                     let control = points[index]
                     let next = points[index + 1]
                     let middle = CGPoint(x: (control.x + next.x) / 2, y: (control.y + next.y) / 2)
-                    // Quadratic through (from, control, middle), spelled as cubic:
-                    // NSBezierPath has no quadratic.
                     let c1 = CGPoint(x: from.x + 2.0 / 3.0 * (control.x - from.x),
                                      y: from.y + 2.0 / 3.0 * (control.y - from.y))
                     let c2 = CGPoint(x: middle.x + 2.0 / 3.0 * (control.x - middle.x),
@@ -117,109 +150,166 @@ enum AnnotationRenderer {
                 }
                 path.line(to: points[points.count - 1])
             }
-            let colour = shape.tool == .marker ? shape.color.withAlphaComponent(0.35) : shape.color
             colour.setStroke()
             path.stroke()
 
         case .text:
             guard !shape.text.isEmpty else { return }
-            let font = NSFont.systemFont(ofSize: max(8, shape.fontSize * space.scale), weight: .semibold)
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: shape.color
-            ]
-            let width = max(40, imageSize.width - shape.start.x - 8)
-            // A caption can hold line breaks, so its box has to be measured
-            // rather than assumed to be one line tall.
+            let attributes = textAttributes(for: shape, scale: space.scale)
+            let wrapWidth = shape.textWidth > 0
+                ? shape.textWidth
+                : max(40, imageSize.width - shape.start.x - 8)
+            let drawWidth = wrapWidth * space.scale
             let measured = (shape.text as NSString).boundingRect(
-                with: CGSize(width: width, height: .greatestFiniteMagnitude),
+                with: CGSize(width: drawWidth, height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: attributes)
             let box = CGRect(x: shape.start.x,
                              y: shape.start.y,
-                             width: width,
-                             height: ceil(measured.height) + 2)
-            (shape.text as NSString).draw(in: space.rect(box), withAttributes: attributes)
+                             width: wrapWidth,
+                             height: (ceil(measured.height) + 2) / max(0.001, space.scale))
+            (shape.text as NSString).draw(with: space.rect(box),
+                                          options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                          attributes: attributes)
+
+        case .number:
+            drawNumberBadge(shape, space: space)
 
         case .mosaic, .blur:
             guard let source = shape.tool == .mosaic ? mosaic : blurred else { return }
-            let area = space.rect(shape.rect)
+            let rawRect = shape.rect
+            guard rawRect.width > 0, rawRect.height > 0, imageSize.width > 0, imageSize.height > 0 else { return }
+
+            // Crop only the affected sub-rectangle from the mosaic/blur source
+            // instead of blitting the entire 5K image per mark.
+            let sx = CGFloat(source.width) / imageSize.width
+            let sy = CGFloat(source.height) / imageSize.height
+            let sourceBounds = CGRect(x: 0, y: 0, width: CGFloat(source.width), height: CGFloat(source.height))
+            let srcCrop = CGRect(x: rawRect.minX * sx,
+                                 y: rawRect.minY * sy,
+                                 width: rawRect.width * sx,
+                                 height: rawRect.height * sy)
+                .integral
+                .intersection(sourceBounds)
+            guard srcCrop.width >= 1, srcCrop.height >= 1,
+                  let tile = source.cropping(to: srcCrop) else { return }
+
+            // Align the drawn rect exactly to the cropped pixel bounds so
+            // mosaic blocks stay locked to the underlying screen pixels.
+            let aligned = CGRect(x: srcCrop.minX / sx,
+                                 y: srcCrop.minY / sy,
+                                 width: srcCrop.width / sx,
+                                 height: srcCrop.height / sy)
+            let area = space.rect(rawRect)
+            let dest = space.rect(aligned)
+
             NSGraphicsContext.saveGraphicsState()
             NSBezierPath(rect: area).addClip()
-            let full = CGRect(x: 0, y: 0, width: imageSize.width, height: imageSize.height)
-            if let context = NSGraphicsContext.current?.cgContext {
-                context.interpolationQuality = .none
-            }
-            // The mosaic/blur source is a full-size image; draw it through the
-            // same space so it lines up with the base.
-            if space.flipped {
-                NSImage(cgImage: source, size: NSSize(width: source.width, height: source.height))
-                    .draw(in: NSRect(x: 0, y: 0,
-                                     width: imageSize.width * space.scale,
-                                     height: imageSize.height * space.scale))
-            } else {
-                let destination = space.rect(full)
-                if let context = NSGraphicsContext.current?.cgContext {
-                    context.draw(source, in: destination)
+            if let cg = NSGraphicsContext.current?.cgContext {
+                cg.interpolationQuality = shape.tool == .mosaic ? .none : .high
+                if space.flipped {
+                    cg.translateBy(x: 0, y: dest.minY + dest.maxY)
+                    cg.scaleBy(x: 1, y: -1)
+                    cg.draw(tile, in: dest)
+                } else {
+                    cg.draw(tile, in: dest)
                 }
             }
             NSGraphicsContext.restoreGraphicsState()
 
-            shape.color.withAlphaComponent(0.3).setStroke()
-            let outline = NSBezierPath(rect: area)
-            outline.lineWidth = 1
-            outline.stroke()
+            if isPreview {
+                shape.color.withAlphaComponent(0.35).setStroke()
+                let outline = NSBezierPath(rect: area)
+                outline.lineWidth = 1
+                outline.stroke()
+            }
         }
     }
 
+    private static func drawNumberBadge(_ shape: AnnotationShape, space: DrawSpace) {
+        let centre = space.point(shape.start)
+        let diameter = shape.numberDiameter * space.scale
+        let circleRect = CGRect(x: centre.x - diameter / 2,
+                                y: centre.y - diameter / 2,
+                                width: diameter,
+                                height: diameter)
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.35)
+        shadow.shadowBlurRadius = 4 * space.scale
+        shadow.shadowOffset = NSSize(width: 0, height: -1 * space.scale)
+        shadow.set()
+
+        shape.color.setFill()
+        NSBezierPath(ovalIn: circleRect).fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let rim = NSBezierPath(ovalIn: circleRect.insetBy(dx: 0.75 * space.scale, dy: 0.75 * space.scale))
+        rim.lineWidth = max(1, 1.5 * space.scale)
+        NSColor.white.withAlphaComponent(0.92).setStroke()
+        rim.stroke()
+
+        let label = "\(shape.number)" as NSString
+        let fontSize = diameter * (label.length >= 2 ? 0.48 : 0.56)
+        let textColor: NSColor = shape.color == .white || shape.color == .systemYellow ? .black : .white
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold),
+            .foregroundColor: textColor
+        ]
+        let size = label.size(withAttributes: attrs)
+        label.draw(at: CGPoint(x: centre.x - size.width / 2, y: centre.y - size.height / 2),
+                   withAttributes: attrs)
+    }
+
+    /// Clean tapered arrow with a sharp filled triangular head.
     private static func drawArrow(from start: CGPoint, to end: CGPoint,
                                   color: NSColor, lineWidth: CGFloat) {
         let dx = end.x - start.x
         let dy = end.y - start.y
-        let length = (dx * dx + dy * dy).squareRoot()
+        let length = hypot(dx, dy)
         guard length > 1 else { return }
         let angle = atan2(dy, dx)
-        let head = min(length * 0.4, max(12, lineWidth * 4))
+        let headLength = min(length * 0.48, max(13, lineWidth * 3.8))
+        let headHalfWidth = headLength * 0.46
+        let shaftEnd = CGPoint(x: end.x - cos(angle) * headLength * 0.72,
+                               y: end.y - sin(angle) * headLength * 0.72)
 
         let shaft = NSBezierPath()
         shaft.lineWidth = lineWidth
         shaft.lineCapStyle = .round
         shaft.move(to: start)
-        shaft.line(to: end)
+        shaft.line(to: shaftEnd)
         color.setStroke()
         shaft.stroke()
 
-        let left = CGPoint(x: end.x - head * cos(angle - .pi / 7),
-                           y: end.y - head * sin(angle - .pi / 7))
-        let right = CGPoint(x: end.x - head * cos(angle + .pi / 7),
-                            y: end.y - head * sin(angle + .pi / 7))
-        let tip = NSBezierPath()
-        tip.lineWidth = lineWidth
-        tip.lineCapStyle = .round
-        tip.lineJoinStyle = .round
-        tip.move(to: left)
-        tip.line(to: end)
-        tip.line(to: right)
-        color.setStroke()
-        tip.stroke()
-    }
+        let perpX = -sin(angle)
+        let perpY = cos(angle)
+        let baseCenter = CGPoint(x: end.x - cos(angle) * headLength,
+                                 y: end.y - sin(angle) * headLength)
+        let left = CGPoint(x: baseCenter.x + perpX * headHalfWidth,
+                           y: baseCenter.y + perpY * headHalfWidth)
+        let right = CGPoint(x: baseCenter.x - perpX * headHalfWidth,
+                            y: baseCenter.y - perpY * headHalfWidth)
 
-    /// Flatten the marks into a new image at native resolution. Uses an
-    /// explicit bitmap so the result is the same size on any display and works
-    /// without a window.
-    /// Full-size mosaic/blur sources, so the live preview can show them before
-    /// anything is committed.
-    static func previewSources(for base: CGImage) -> (mosaic: CGImage?, blur: CGImage?) {
-        (makeMosaic(base), makeBlur(base))
+        let head = NSBezierPath()
+        head.move(to: end)
+        head.line(to: left)
+        head.line(to: shaftEnd)
+        head.line(to: right)
+        head.close()
+        color.setFill()
+        head.fill()
     }
 
     static func flatten(_ base: CGImage, shapes: [AnnotationShape]) -> CGImage? {
         guard !shapes.isEmpty else { return base }
         let width = base.width
         let height = base.height
+        let colorSpace = Rounded.colorSpace(for: base)
         guard let context = CGContext(data: nil, width: width, height: height,
                                       bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      space: colorSpace,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
 
@@ -237,7 +327,7 @@ enum AnnotationRenderer {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         for shape in shapes {
             draw(shape, space: space, mosaic: mosaic, blurred: blurred,
-                 imageSize: CGSize(width: width, height: height))
+                 imageSize: CGSize(width: width, height: height), isPreview: false)
         }
         NSGraphicsContext.current = previous
 

@@ -5,17 +5,21 @@ struct ScrollFrame {
     let width: Int
     let height: Int
     let bytes: [UInt8]
+    let colorSpace: CGColorSpace
 
-    init(width: Int, height: Int, bytes: [UInt8]) {
+    init(width: Int, height: Int, bytes: [UInt8],
+         colorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()) {
         self.width = width
         self.height = height
         self.bytes = bytes
+        self.colorSpace = colorSpace
     }
 
     init?(image: CGImage) {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { return nil }
+        let space = Rounded.colorSpace(for: image)
 
         var buffer = [UInt8](repeating: 0, count: width * height * 4)
         let ok = buffer.withUnsafeMutableBytes { raw -> Bool in
@@ -25,10 +29,9 @@ struct ScrollFrame {
                                           height: height,
                                           bitsPerComponent: 8,
                                           bytesPerRow: width * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          space: space,
                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { return false }
-            // A bitmap context already stores the top row first.
             context.interpolationQuality = .none
             context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
             return true
@@ -38,123 +41,58 @@ struct ScrollFrame {
         self.width = width
         self.height = height
         self.bytes = buffer
+        self.colorSpace = space
     }
 }
 
 extension ScrollFrame {
-    /// (1, 2, 1) vertical blur. Browsers and ProMotion displays scroll at
-    /// fractional offsets, which resamples text; without this every row differs
-    /// slightly and no integer shift wins.
+    /// (1, 2, 1) vertical blur using unsafe pointer loops so ProMotion /
+    /// browser sub-pixel scrolling aligns cleanly without slow array checks.
     func blurredVertically() -> ScrollFrame {
         guard height > 2 else { return self }
         var output = bytes
         let rowBytes = width * 4
-        for y in 1..<(height - 1) {
-            let above = (y - 1) * rowBytes
-            let here = y * rowBytes
-            let below = (y + 1) * rowBytes
-            for i in 0..<rowBytes {
-                let value = (Int(bytes[above + i]) + 2 * Int(bytes[here + i]) + Int(bytes[below + i])) / 4
-                output[here + i] = UInt8(value)
+        bytes.withUnsafeBufferPointer { srcBuf in
+            output.withUnsafeMutableBufferPointer { dstBuf in
+                guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                for y in 1..<(height - 1) {
+                    let above = src.advanced(by: (y - 1) * rowBytes)
+                    let here = src.advanced(by: y * rowBytes)
+                    let below = src.advanced(by: (y + 1) * rowBytes)
+                    let out = dst.advanced(by: y * rowBytes)
+                    for i in 0..<rowBytes {
+                        let value = (Int(above[i]) + (Int(here[i]) << 1) + Int(below[i])) >> 2
+                        out[i] = UInt8(value)
+                    }
+                }
             }
         }
-        return ScrollFrame(width: width, height: height, bytes: output)
+        return ScrollFrame(width: width, height: height, bytes: output, colorSpace: colorSpace)
     }
 }
 
 enum ScrollMatch: Equatable {
-    /// Nothing moved (or only a caret blinked).
     case unchanged
-    /// Content moved by `rows`: positive means the page scrolled down (content
-    /// moved up), negative means it scrolled up. `stickyTop` / `stickyBottom`
-    /// rows never move and must be emitted only once.
     case advance(rows: Int, stickyTop: Int, stickyBottom: Int)
-    /// Too fast, too little overlap, or repeating content: refuse to guess.
     case failed
 }
 
-/// Finds how far the content moved between two frames.
-///
-/// Every row is reduced to a short fingerprint (its brightness profile). The
-/// two sequences of fingerprints are then aligned by brute force over every
-/// plausible shift. Correlation over sampled pixels was tried first and kept
-/// picking aliases on sparse pages — a row fingerprint is what actually
-/// identifies "this row is *that* row, 570 lines earlier".
+/// Finds how far the content moved between two frames via per-row brightness
+/// fingerprints aligned over every plausible vertical shift.
 enum ScrollMatcher {
-    /// How many evenly spaced samples make up one row's fingerprint.
     private static let samples = 16
-    /// A perfect match is ~0; above this the frames do not really line up.
     private static let acceptCost = 0.03
 
-    static func compare(_ previous: ScrollFrame, _ current: ScrollFrame) -> ScrollMatch {
-        if previous.bytes == current.bytes { return .unchanged }
-
-        let top = stickyRun(previous, current, fromTop: true)
-        let bottom = stickyRun(previous, current, fromTop: false)
-        let body = min(previous.height, current.height) - top - bottom
-        guard body >= 48 else { return .failed }
-
-        let minOverlap = max(48, body / 12)
-
-        let a = RowProfile(previous, samples: samples)
-        let b = RowProfile(current, samples: samples)
-        guard a.height == b.height, a.stride == b.stride else { return .failed }
-
-        // Coarse pass over every shift in both directions, every third row.
-        var coarse: [(shift: Int, cost: Double)] = []
-        let limit = body - minOverlap
-        guard limit >= 6 else { return .failed }
-        for shift in -limit...limit {
-            coarse.append((shift, cost(a, b, shift: shift, top: top, bottom: bottom, step: 3)))
-        }
-        guard let best = coarse.min(by: { $0.cost < $1.cost }) else { return .failed }
-
-        let zeroCost = cost(a, b, shift: 0, top: top, bottom: bottom, step: 1)
-
-        // Refine around the winner on every row.
-        var winner = best
-        for shift in max(-limit, best.shift - 4)...min(limit, best.shift + 4) {
-            let value = cost(a, b, shift: shift, top: top, bottom: bottom, step: 1)
-            if value < winner.cost { winner = (shift, value) }
-        }
-        guard winner.shift != 0 else { return .unchanged }
-        guard winner.cost <= acceptCost else {
-            // No shift explains the difference; if standing still is no worse
-            // this was a redraw (caret, clock, spinner), not a scroll.
-            return zeroCost <= acceptCost ? .unchanged : .failed
-        }
-        // Standing still explains the frames just as well: a redraw, not a scroll.
-        if zeroCost <= winner.cost * 1.6 + 0.0005 { return .unchanged }
-
-        // Repeating layouts give several equally good shifts; refuse rather
-        // than duplicating a screen.
-        let rivals = coarse.filter {
-            abs($0.shift - winner.shift) > 12 && $0.cost <= winner.cost + 0.004
-        }
-        if !rivals.isEmpty {
-            for rival in rivals.prefix(4) {
-                let value = cost(a, b, shift: rival.shift, top: top, bottom: bottom, step: 1)
-                if value <= winner.cost + 0.004 { return .failed }
-            }
-        }
-
-        return .advance(rows: winner.shift, stickyTop: top, stickyBottom: bottom)
-    }
-
-    /// Per-row fingerprint.
-    ///
-    /// Brightness samples alone cannot tell two lines of text apart on a sparse
-    /// page — most columns are blank. Ink density, contrast spread and where
-    /// the ink starts are what actually identify a row, so they are part of the
-    /// fingerprint too. Everything is kept on the same 0...255 scale so one
-    /// cost function covers all of it.
-    private struct RowProfile {
+    /// Cached per-row fingerprint of a frame (computed once per frame from its
+    /// vertically-blurred copy so consecutive comparisons reuse `previous`).
+    struct RowProfile {
         let width: Int
         let height: Int
         let stride: Int
         let values: [Float]
 
-        init(_ frame: ScrollFrame, samples: Int) {
+        init(_ rawFrame: ScrollFrame, samples: Int = ScrollMatcher.samples) {
+            let frame = rawFrame.blurredVertically()
             let width = frame.width
             let height = frame.height
             let stride = samples + 4
@@ -167,47 +105,56 @@ enum ScrollMatcher {
                 columns[i] = min(width - 1, margin + i * (span - 1) / max(1, samples - 1))
             }
 
-            for y in 0..<height {
-                let rowBase = y * width * 4
-                var sum = 0.0
-                var sumSquares = 0.0
-                var ink = 0.0
-                var count = 0.0
-                var firstInk = -1
+            frame.bytes.withUnsafeBufferPointer { bytesBuf in
+                values.withUnsafeMutableBufferPointer { valBuf in
+                    guard let src = bytesBuf.baseAddress, let dst = valBuf.baseAddress else { return }
+                    let rowBytes = width * 4
+                    let invWidth255 = Float(255.0 / Double(max(1, width)))
 
-                // Every other pixel is plenty for density and contrast.
-                var x = 0
-                while x < width {
-                    let index = rowBase + x * 4
-                    let luma = Double(frame.bytes[index]) * 0.299
-                        + Double(frame.bytes[index + 1]) * 0.587
-                        + Double(frame.bytes[index + 2]) * 0.114
-                    sum += luma
-                    sumSquares += luma * luma
-                    if luma < 128 {
-                        ink += 1
-                        if firstInk < 0 { firstInk = x }
+                    for y in 0..<height {
+                        let rowPtr = src.advanced(by: y * rowBytes)
+                        var sum: Float = 0
+                        var sumSquares: Float = 0
+                        var ink: Float = 0
+                        var count: Float = 0
+                        var firstInk = -1
+
+                        var x = 0
+                        while x < width {
+                            let idx = x << 2
+                            let luma = Float(rowPtr[idx]) * 0.299
+                                + Float(rowPtr[idx + 1]) * 0.587
+                                + Float(rowPtr[idx + 2]) * 0.114
+                            sum += luma
+                            sumSquares += luma * luma
+                            if luma < 128 {
+                                ink += 1
+                                if firstInk < 0 { firstInk = x }
+                            }
+                            count += 1
+                            x += 2
+                        }
+                        let invCount = count > 0 ? 1.0 / count : 0
+                        let mean = sum * invCount
+                        let variance = max(0, sumSquares * invCount - mean * mean)
+
+                        let out = dst.advanced(by: y * stride)
+                        out[0] = mean
+                        out[1] = min(255, variance.squareRoot() * 2)
+                        out[2] = ink * invCount * 255
+                        out[3] = firstInk >= 0 ? min(255, Float(firstInk) * invWidth255) : 255
+
+                        for i in 0..<samples {
+                            let idx = columns[i] << 2
+                            let luma = Float(rowPtr[idx]) * 0.299
+                                + Float(rowPtr[idx + 1]) * 0.587
+                                + Float(rowPtr[idx + 2]) * 0.114
+                            out[4 + i] = luma - mean
+                        }
                     }
-                    count += 1
-                    x += 2
-                }
-                let mean = count > 0 ? sum / count : 0
-                let variance = max(0, (count > 0 ? sumSquares / count : 0) - mean * mean)
-
-                let out = y * stride
-                values[out] = Float(mean)
-                values[out + 1] = Float(min(255, variance.squareRoot() * 2))
-                values[out + 2] = Float(ink / max(1, count) * 255)
-                values[out + 3] = Float(firstInk >= 0 ? min(255, Double(firstInk) / Double(width) * 255) : 255)
-
-                for i in 0..<samples {
-                    let index = rowBase + columns[i] * 4
-                    let luma = Double(frame.bytes[index]) * 0.299
-                        + Double(frame.bytes[index + 1]) * 0.587
-                        + Double(frame.bytes[index + 2]) * 0.114
-                    values[out + 4 + i] = Float(luma - mean)
                 }
             }
+
             self.width = width
             self.height = height
             self.stride = stride
@@ -215,41 +162,108 @@ enum ScrollMatcher {
         }
     }
 
-    /// Mean squared difference of the overlapping row fingerprints, in [0, 1].
+    static func compare(_ previous: ScrollFrame, _ current: ScrollFrame) -> ScrollMatch {
+        compareWithProfile(previous, current, previousProfile: nil).match
+    }
+
+    static func compareWithProfile(_ previous: ScrollFrame,
+                                   _ current: ScrollFrame,
+                                   previousProfile: RowProfile?) -> (match: ScrollMatch, currentProfile: RowProfile?) {
+        if framesIdentical(previous, current) {
+            return (.unchanged, previousProfile)
+        }
+
+        let top = stickyRun(previous, current, fromTop: true)
+        let bottom = stickyRun(previous, current, fromTop: false)
+        let body = min(previous.height, current.height) - top - bottom
+        guard body >= 48 else { return (.failed, nil) }
+
+        let minOverlap = max(48, body / 12)
+        let limit = body - minOverlap
+        guard limit >= 6 else { return (.failed, nil) }
+
+        let a = previousProfile ?? RowProfile(previous, samples: samples)
+        let b = RowProfile(current, samples: samples)
+        guard a.height == b.height, a.stride == b.stride else { return (.failed, b) }
+
+        var coarse: [(shift: Int, cost: Double)] = []
+        coarse.reserveCapacity(limit * 2 + 1)
+        for shift in -limit...limit {
+            coarse.append((shift, cost(a, b, shift: shift, top: top, bottom: bottom, step: 3)))
+        }
+        guard let best = coarse.min(by: { $0.cost < $1.cost }) else { return (.failed, b) }
+
+        let zeroCost = cost(a, b, shift: 0, top: top, bottom: bottom, step: 1)
+
+        var winner = best
+        for shift in max(-limit, best.shift - 4)...min(limit, best.shift + 4) {
+            let value = cost(a, b, shift: shift, top: top, bottom: bottom, step: 1)
+            if value < winner.cost { winner = (shift, value) }
+        }
+        guard winner.shift != 0 else { return (.unchanged, b) }
+        guard winner.cost <= acceptCost else {
+            return (zeroCost <= acceptCost ? .unchanged : .failed, b)
+        }
+        if zeroCost <= winner.cost * 1.6 + 0.0005 { return (.unchanged, b) }
+
+        let rivals = coarse.filter {
+            abs($0.shift - winner.shift) > 12 && $0.cost <= winner.cost + 0.004
+        }
+        if !rivals.isEmpty {
+            for rival in rivals.prefix(4) {
+                let value = cost(a, b, shift: rival.shift, top: top, bottom: bottom, step: 1)
+                if value <= winner.cost + 0.004 { return (.failed, b) }
+            }
+        }
+
+        return (.advance(rows: winner.shift, stickyTop: top, stickyBottom: bottom), b)
+    }
+
+    private static func framesIdentical(_ a: ScrollFrame, _ b: ScrollFrame) -> Bool {
+        guard a.width == b.width, a.height == b.height, a.bytes.count == b.bytes.count else { return false }
+        let count = a.bytes.count
+        guard count > 0 else { return true }
+        // Fast strided probe rejects moving frames in nanoseconds before a full scan.
+        let strideStep = max(1, count / 64)
+        var i = 0
+        while i < count {
+            if a.bytes[i] != b.bytes[i] { return false }
+            i += strideStep
+        }
+        return a.bytes == b.bytes
+    }
+
     private static func cost(_ a: RowProfile, _ b: RowProfile, shift: Int,
                              top: Int, bottom: Int, step: Int) -> Double {
-        let first = top
+        let first = max(top, -shift)
         let last = min(a.height - bottom - shift, b.height - bottom)
         guard last > first else { return 1 }
 
         let stride = a.stride
-        var total = 0.0
+        var total: Double = 0
         var rows = 0
-        var row = first
-        while row < last {
-            let source = row + shift
-            if source < 0 || source >= a.height {
-                row += step
-                continue
+        a.values.withUnsafeBufferPointer { aBuf in
+            b.values.withUnsafeBufferPointer { bBuf in
+                guard let aPtr = aBuf.baseAddress, let bPtr = bBuf.baseAddress else { return }
+                var row = first
+                while row < last {
+                    let ai = (row + shift) * stride
+                    let bi = row * stride
+                    var rowCost: Float = 0
+                    for k in 0..<stride {
+                        let d = aPtr[ai + k] - bPtr[bi + k]
+                        rowCost += d * d
+                    }
+                    total += Double(rowCost)
+                    rows += 1
+                    row += step
+                }
             }
-            let ai = source * stride
-            let bi = row * stride
-            var rowCost = 0.0
-            for k in 0..<stride {
-                let d = Double(a.values[ai + k] - b.values[bi + k])
-                rowCost += d * d
-            }
-            // Each row's mean sits in slot 0; the samples are centred, so both
-            // halves are on the same 0...255 scale.
-            total += rowCost
-            rows += 1
-            row += step
         }
         guard rows > 0 else { return 1 }
-        return total / (Double(rows) * Double(stride) * 255.0 * 255.0)
+        return total / (Double(rows) * Double(stride) * 65_025.0)
     }
 
-    /// Human-readable scoring, used by the matcher CLI and PEG_DEBUG.
     static func diagnose(_ rawPrevious: ScrollFrame, _ rawCurrent: ScrollFrame) -> String {
         guard rawPrevious.width == rawCurrent.width, rawPrevious.height == rawCurrent.height else {
             return "size mismatch"
@@ -259,8 +273,8 @@ enum ScrollMatcher {
         let body = rawPrevious.height - top - bottom
         guard body >= 48 else { return "body too small top=\(top) bottom=\(bottom)" }
 
-        let a = RowProfile(rawPrevious.blurredVertically(), samples: samples)
-        let b = RowProfile(rawCurrent.blurredVertically(), samples: samples)
+        let a = RowProfile(rawPrevious, samples: samples)
+        let b = RowProfile(rawCurrent, samples: samples)
         let limit = body - max(48, body / 12)
         guard limit >= 6 else { return "no room to scroll" }
 
@@ -275,10 +289,8 @@ enum ScrollMatcher {
             + " best=[\(head)] -> " + "\(compare(rawPrevious, rawCurrent))"
     }
 
-    /// How many leading (or trailing) rows are identical in both frames.
-    /// A sticky header or footer should be stitched once, not on every screen.
     private static func stickyRun(_ a: ScrollFrame, _ b: ScrollFrame, fromTop: Bool) -> Int {
-        let limit = a.height / 4
+        let limit = min(a.height, b.height) / 4
         var count = 0
         while count < limit {
             let row = fromTop ? count : a.height - 1 - count
@@ -288,10 +300,8 @@ enum ScrollMatcher {
         return count >= 4 ? count : 0
     }
 
-    /// Mean absolute luma difference of one raw row, used to spot rows that
-    /// do not move at all (a header, a footer).
     private static func rowDistance(_ a: ScrollFrame, _ b: ScrollFrame, row: Int, columns: Int) -> Double {
-        guard row >= 0, row < a.height else { return 255 }
+        guard row >= 0, row < a.height, row < b.height else { return 255 }
         let width = a.width
         let margin = max(1, width / 12)
         let span = max(1, width - margin * 2)
